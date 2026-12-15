@@ -17,10 +17,11 @@ import numpy as np
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import (QColor, QFont, QImage, QPixmap, QTextCharFormat,
                          QTextCursor)
-from PyQt5.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QPushButton,
-                             QTextEdit, QVBoxLayout, QWidget)
+from PyQt5.QtWidgets import (QCheckBox, QFileDialog, QHBoxLayout, QLabel,
+                             QPushButton, QTextEdit, QVBoxLayout, QWidget)
 
 import config
+from agent import Agent, AgentLoopError, default_tools
 from ocr_engine import OcrEngine
 from screen_capture import RegionSelector, get_dpi_ratio
 from translator import OllamaNotReady, Translator
@@ -77,6 +78,42 @@ class _ImageOcrWorker(QThread):
             self.failed.emit(str(e))
 
 
+class _AgentWorker(QThread):
+    """在后台线程里跑 Agent.run()，避免卡住 UI。"""
+    step = pyqtSignal(str)                  # "[step 2] assistant: ..."
+    tool_call = pyqtSignal(str, str, str)   # tool_name, args_json, result
+    done = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, agent: Agent, user_input: str, parent=None):
+        super().__init__(parent)
+        self.agent = agent
+        self.user_input = user_input
+
+    def run(self):
+        try:
+            def on_step(s: str):
+                self.step.emit(s)
+            def on_tool(name: str, args: dict, result: str):
+                import json as _j
+                try:
+                    arg_str = _j.dumps(args, ensure_ascii=False)
+                except Exception:
+                    arg_str = str(args)
+                self.tool_call.emit(name, arg_str, result)
+            reply = self.agent.run(
+                self.user_input,
+                on_step=on_step,
+                on_tool=on_tool,
+            )
+            self.done.emit(reply)
+        except AgentLoopError as e:
+            self.failed.emit(str(e))
+        except Exception as e:
+            log_err("Agent 崩: %s", e)
+            self.failed.emit(str(e))
+
+
 class _InputEdit(QTextEdit):
     """Enter 发送，Shift+Enter 换行（和主流聊天客户端一致）。"""
     submitted = pyqtSignal()
@@ -105,8 +142,12 @@ class ChatPanel(QWidget):
         self._pending_user_text = ""
         self._chat_worker: _ChatWorker | None = None
         self._image_worker: _ImageOcrWorker | None = None
+        self._agent_worker: _AgentWorker | None = None
         self._selector: RegionSelector | None = None
         self._dpi_ratio = get_dpi_ratio()
+
+        # Agent
+        self._agent = Agent(translator=translator, tools=default_tools())
 
         self._build_ui()
 
@@ -149,17 +190,35 @@ class ChatPanel(QWidget):
         self.btn_send = QPushButton("发送", self)
         self.btn_send.clicked.connect(self.on_send)
 
+        self.chk_agent = QCheckBox("Agent 模式", self)
+        self.chk_agent.setToolTip(
+            "开启后输入会让 Agent 多步调用工具（run_command / 读文件 / OCR 等）。"
+            "关闭则是普通单轮对话。")
+        self.chk_agent.stateChanged.connect(self._on_agent_toggled)
+
         btn_row = QHBoxLayout()
+        btn_row.addWidget(self.chk_agent)
         btn_row.addWidget(self.btn_upload)
         btn_row.addWidget(self.btn_shot)
         btn_row.addWidget(self.btn_clear)
         btn_row.addStretch(1)
         btn_row.addWidget(self.btn_send)
 
+        # ── Agent 工具日志面板（默认隐藏，Agent 模式时显示）─────────────
+        self.tool_log = QTextEdit(self)
+        self.tool_log.setReadOnly(True)
+        self.tool_log.setFixedHeight(130)
+        self.tool_log.setPlaceholderText("Agent 工具执行日志（开启 Agent 模式后显示）")
+        self.tool_log.setStyleSheet(
+            "background:#f5f5f5; border:1px solid #ddd; "
+            "font-family: Consolas, 'Courier New', monospace; font-size:11px;")
+        self.tool_log.hide()
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
         layout.addWidget(self.view, 1)
+        layout.addWidget(self.tool_log)
         layout.addWidget(self.att_bar)
         layout.addWidget(self.input)
         layout.addLayout(btn_row)
@@ -185,7 +244,8 @@ class ChatPanel(QWidget):
         self.view.setTextCursor(cursor)
 
     def _set_busy(self, busy: bool, label: str = "生成中…"):
-        for w in (self.btn_send, self.btn_upload, self.btn_shot, self.btn_clear):
+        for w in (self.btn_send, self.btn_upload, self.btn_shot,
+                  self.btn_clear, self.chk_agent):
             w.setEnabled(not busy)
         self.btn_send.setText(label if busy else "发送")
 
@@ -254,12 +314,30 @@ class ChatPanel(QWidget):
 
     # ── 发送 ────────────────────────────────────────────────
     def on_send(self):
-        if self._chat_worker is not None and self._chat_worker.isRunning():
+        busy = ((self._chat_worker is not None and self._chat_worker.isRunning())
+                or (self._agent_worker is not None and self._agent_worker.isRunning()))
+        if busy:
             return
         text = self.input.toPlainText().strip()
         if not text and self._att_arr is None:
             return
 
+        # Agent 模式：多步工具调用
+        if self.chk_agent.isChecked():
+            if self._att_arr is not None:
+                self._append_prefix("系统", "#b00020")
+                self._append_plain("Agent 模式下请先点「移除图片」。"
+                                   "Agent 有自己的 ocr_region 工具，可直接框选屏幕区域。")
+                return
+            self.input.clear()
+            self._append_prefix("你", "#1565c0")
+            self._append_plain(text)
+            self.tool_log.clear()
+            self._append_tool_log(f"▶ Agent 开始处理：{text}")
+            self._start_agent(text)
+            return
+
+        # 普通对话模式
         # 有图片 → 先 OCR，再带着识别结果提问
         if self._att_arr is not None:
             self._pending_user_text = text
@@ -340,14 +418,69 @@ class ChatPanel(QWidget):
             self._messages.pop()
         self._append_plain(f"\n[出错] {msg}")
 
+    # ── Agent 模式 ──────────────────────────────────────────
+
+    def _on_agent_toggled(self, state: int):
+        """切换 Agent 模式时，显示/隐藏工具日志面板。"""
+        on = state == Qt.Checked
+        if on:
+            self.tool_log.show()
+            self._append_tool_log("✓ Agent 模式开启（可用工具：run_command / read_file / write_file / list_dir / ocr_region）")
+        else:
+            self.tool_log.hide()
+
+    def _start_agent(self, user_input: str):
+        self._set_busy(True, "Agent 运行中…")
+        self._append_prefix("Agent", "#6a1b9a")
+
+        self._agent_worker = _AgentWorker(self._agent, user_input, self)
+        self._agent_worker.step.connect(self._on_agent_step)
+        self._agent_worker.tool_call.connect(self._on_agent_tool)
+        self._agent_worker.done.connect(self._on_agent_done)
+        self._agent_worker.failed.connect(self._on_agent_failed)
+        self._agent_worker.start()
+
+    def _on_agent_step(self, msg: str):
+        self._append_tool_log(f"  {msg}")
+
+    def _on_agent_tool(self, name: str, args_json: str, result: str):
+        # 工具输出截断到日志可读
+        preview = (result[:400] + "…") if len(result) > 400 else result
+        self._append_tool_log(f"  🔧 {name}({args_json})\n  → {preview}")
+
+    def _on_agent_done(self, text: str):
+        self._set_busy(False)
+        text = (text or "").strip()
+        if text:
+            self._append_plain(text)
+            self._append_tool_log(f"✓ Agent 完成")
+        else:
+            self._append_plain("（Agent 没有返回内容）")
+
+    def _on_agent_failed(self, msg: str):
+        self._set_busy(False)
+        self._append_plain(f"\n[Agent 出错] {msg}")
+        self._append_tool_log(f"✗ Agent 出错: {msg}")
+
+    def _append_tool_log(self, text: str):
+        """往工具日志面板追加一行。"""
+        self.tool_log.moveCursor(QTextCursor.End)
+        cursor = self.tool_log.textCursor()
+        if self.tool_log.toPlainText().strip():
+            cursor.insertBlock()
+        cursor.insertText(text)
+        self.tool_log.setTextCursor(cursor)
+
     # ── 清空历史 ────────────────────────────────────────────
     def on_clear_history(self):
-        if self._chat_worker is not None and self._chat_worker.isRunning():
+        busy = ((self._chat_worker is not None and self._chat_worker.isRunning())
+                or (self._agent_worker is not None and self._agent_worker.isRunning()))
+        if busy:
             return
         self._messages.clear()
         self._clear_attachment()
-        # 清空后回到「对话前」状态：视图为空，占位小字自动显示
         self.view.clear()
+        self.tool_log.clear()
 
     # ── 工具 ────────────────────────────────────────────────
     @staticmethod
@@ -372,7 +505,7 @@ class ChatPanel(QWidget):
     # ── 关闭 ────────────────────────────────────────────────
     def shutdown(self):
         """等后台线程收尾（嵌入主窗口时主窗关闭不会触发 closeEvent）。"""
-        for w in (self._chat_worker, self._image_worker):
+        for w in (self._chat_worker, self._image_worker, self._agent_worker):
             if w is not None and w.isRunning():
                 w.wait(3000)
 
