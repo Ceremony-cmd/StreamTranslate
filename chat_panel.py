@@ -394,7 +394,7 @@ class ChatPanel(QWidget):
         payload = ([{"role": "system", "content": _SYSTEM_PROMPT}]
                    + self._messages[-_MAX_HISTORY_MESSAGES:])
 
-        self._append_prefix("Qwen", "#2e7d32")
+        self._append_prefix("模型", "#2e7d32")
         self._set_busy(True, "生成中…")
 
         self._chat_worker = _ChatWorker(self.translator, payload, self)
