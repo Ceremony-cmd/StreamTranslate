@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 import sys
+from difflib import SequenceMatcher
 
 import mss
 import numpy as np
@@ -348,7 +349,7 @@ class MainWindow(QWidget):
         layout.addWidget(self.splitter)
 
         self._monitor_timer = QTimer(self)
-        self._monitor_timer.setInterval(400)
+        self._monitor_timer.setInterval(200)
         self._monitor_timer.timeout.connect(self.tick_monitor)
 
         # 悬浮窗拖动手柄
@@ -539,6 +540,10 @@ class MainWindow(QWidget):
         self._ocr_worker.failed.connect(self._on_ocr_failed)
         self._ocr_worker.start()
 
+    # 编辑距离/相似度阈值：新结果和上一条稳定文本差异低于此值视为抖动，丢弃
+    _SIM_THRESHOLD = 0.88   # SequenceMatcher ratio，≥ 此值就视为抖（短句单字符抖动需放宽）
+    _LEV_RATIO = 0.12       # 编辑距离 / 较长长度，< 此比例视为抖
+
     def _on_ocr_done(self, text: str, conf: float = 0.0):
         text = (text or "").strip()
         if not text or text == "(无文字)":
@@ -546,6 +551,23 @@ class MainWindow(QWidget):
             return
 
         cur_norm = _normalize_for_compare(text)
+
+        # ── 编辑距离相似度过滤（方案 A 重加）───────────────────────────
+        # 首帧直出模式下，OCR 每帧结果都过来，这里挡掉空格/标点/零星字符抖动
+        if self._last_ocr_text:
+            last_norm = _normalize_for_compare(self._last_ocr_text)
+            # 层 1：归一化后完全相同 → 只有空格/标点/大小写差，抖
+            if cur_norm == last_norm:
+                return
+            # 层 2：SequenceMatcher 相似度足够高 → 零星字符抖动
+            ratio = SequenceMatcher(None, cur_norm, last_norm).ratio()
+            if ratio >= self._SIM_THRESHOLD:
+                return
+            # 层 3：编辑距离相对长度比很小 → 只差 1~2 个字符
+            max_len = max(len(cur_norm), len(last_norm))
+            if max_len > 0 and _levenshtein(cur_norm, last_norm) / max_len < self._LEV_RATIO:
+                return
+        # ──────────────────────────────────────────────────────────────
 
         # 跨帧共识投票：同一句攒够共识才输出；未锁定时保持上一句显示不变
         confirmed = self._stabilizer.feed(text, cur_norm, conf)

@@ -11,13 +11,13 @@ import torch
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 # ── OCR（EasyOCR）────────────────────────────────────────────
-# 日语模式：easyocr 的日文模型只允许和英文组合
-# 注意：中日文不能共用同一个模型，需要中文请改成 ["ch_sim", "en"]
-OCR_LANGS = ["ja", "en"]
+# 英文字幕：只跑英语模型，最快最准
+# 需要中文改 ["ch_sim", "en"]，需要日文改 ["ja", "en"]
+OCR_LANGS = ["en"]
 
 # 置信度过滤阈值（0-1）；低于此值的碎片会被丢掉
 # 如果 OCR 漏字多就调低到 0.3，噪音多就调到 0.6~0.7
-OCR_CONF_THRESHOLD = 0.5
+OCR_CONF_THRESHOLD = 0.35
 
 # 是否做图像预处理（灰度 + CLAHE + 小图放大），能明显提升低分辨率字幕识别率
 OCR_PREPROCESS = True
@@ -25,8 +25,8 @@ OCR_PREPROCESS = True
 # ── 跨帧投票（电影字幕在运动背景下的识别稳定性）──────────────
 # 同一句字幕静止多帧，运动背景会带来单帧抖动/模糊；连抓多帧做共识投票，
 # 出现次数最多的文本才是正确结果。攒够共识才锁死输出，锁死后直到下一句前都不变。
-OCR_VOTE_MIN_AGREEMENT = 3   # 同一文本至少出现几次才视为共识（越大越稳、越慢）
-OCR_VOTE_MAX_FRAMES = 6      # 本轮最多攒几帧就强制出结果（避免一直等不到共识）
+OCR_VOTE_MIN_AGREEMENT = 1   # 1=首帧直出（最快）；越大越稳、越慢
+OCR_VOTE_MAX_FRAMES = 4      # 本轮最多攒几帧就强制出结果（避免一直等不到共识）
 
 # ── 翻译（Ollama 本地部署）───────────────────────────────────
 OLLAMA_HOST = "http://127.0.0.1:11434"
