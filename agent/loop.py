@@ -219,36 +219,45 @@ class Agent:
                                tool_calls=tool_calls or None)
 
     @staticmethod
-    def _ollama_normalize_message(m: dict) -> dict:
-        """把 OpenAI 风格 message 降级成 Ollama 能理解的。
+    def _normalize_message_for_chat(m: dict) -> dict:
+        """把 OpenAI function calling 风格的 message 降级成任何 API 都接受的纯格式。
 
-        Ollama 旧版本不认 role="tool" 和 assistant.tool_calls 结构。
-        这里把 tool → user，内容前加 [tool_result: 工具名] 前缀。
-        assistant 的 tool_calls 也展开成 content。
+        问题：不是所有 API 都认 role="tool" 和 assistant.tool_calls。
+        做法：
+          - role="tool" → role="user"，内容前加 [tool_result: 工具名]
+          - role="assistant" 且有 tool_calls → 展开成纯文字 content，丢掉 tool_calls 字段
         """
         role = m.get("role", "user")
         content = m.get("content", "")
 
         if role == "tool":
+            # tool_call_id 长这样："step2_run_command"
             tc_id = m.get("tool_call_id", "tool")
-            tool_name = tc_id.split("_")[0] if "_" in tc_id else "tool"
+            tool_name = tc_id.split("_", 1)[1] if "_" in tc_id else tc_id
             return {
                 "role": "user",
                 "content": f"[tool_result: {tool_name}]\n{content}",
             }
 
         if role == "assistant" and m.get("tool_calls"):
-            # 把 tool_calls 拼成可读文本放 content 里，Ollama 旧版本会忽略结构化字段
             calls_text = ""
             for tc in m["tool_calls"]:
                 fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
-                calls_text += f"调用工具 {fn.get('name','')}: {fn.get('arguments','')}\n"
-            return {
-                "role": "assistant",
-                "content": (content + "\n" + calls_text).strip() if content else calls_text.strip(),
-            }
+                try:
+                    args_str = json.dumps(
+                        json.loads(fn.get("arguments", "{}")), ensure_ascii=False)
+                except Exception:
+                    args_str = fn.get("arguments", "{}")
+                calls_text += f"调用工具 {fn.get('name', '')}: {args_str}\n"
+            merged = (content + "\n" + calls_text).strip() if content else calls_text.strip()
+            return {"role": "assistant", "content": merged}
 
         return {"role": role, "content": content}
+
+    @staticmethod
+    def _ollama_normalize_message(m: dict) -> dict:
+        """兼容旧版 Ollama，和上面的通用 normalize 效果一样。"""
+        return Agent._normalize_message_for_chat(m)
 
     # ── OpenAI 兼容 API 后端 ──────────────────────────────────
 
@@ -257,9 +266,12 @@ class Agent:
         api = self.translator.api_backend
         assert api is not None
 
+        # 降级：不是所有 API 都认 role="tool" 和 assistant.tool_calls
+        normalized = [self._normalize_message_for_chat(m) for m in messages]
+
         payload = {
             "model": api.model,
-            "messages": list(messages),
+            "messages": normalized,
             "stream": False,
             "temperature": 0.7,
         }
