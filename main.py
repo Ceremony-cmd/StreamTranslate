@@ -257,8 +257,10 @@ class MainWindow(QWidget):
         self._last_translated = ""        # 最近一次送去翻译的原文，避免重复调 LLM
         self._last_translated_norm = ""   # 上面那句的归一化形式（判重用）
         self._last_frame_hash: bytes | None = None   # 帧差分：背景没变就跳过 OCR
+        self._diff_skip_count = 0                    # 连续帧差分跳过计数（到阈值强制跑一次）
         self._stabilizer = SubtitleStabilizer()      # 跨帧共识投票，识别一次正确并锁死
         self._pending_translate = ""      # 已确认待翻译的句子（worker 忙时下一帧重试）
+        self._pending_arr: np.ndarray | None = None  # OCR Worker 忙时暂存的最新一帧（不丢）
 
         self._dpi_ratio = get_dpi_ratio()
 
@@ -305,13 +307,13 @@ class MainWindow(QWidget):
         # 不设 maximumHeight：高度交给下面嵌套的 QSplitter，用户可拖动调整
         self.ocr_edit = QTextEdit()
         self.ocr_edit.setReadOnly(True)
-        self.ocr_edit.setPlaceholderText("【原文】框选一个区域后会自动识别")
+        self.ocr_edit.setPlaceholderText("框选一个区域后会自动识别")
         self.ocr_edit.setStyleSheet("background:#f5f5f5;")
 
         # 翻译结果
         self.trans_edit = QTextEdit()
         self.trans_edit.setReadOnly(True)
-        self.trans_edit.setPlaceholderText("【译文】Ollama 流式翻译结果会边生成边显示")
+        self.trans_edit.setPlaceholderText("流式翻译结果会边生成边显示")
 
         # 原文 / 译文之间可拖动分隔：与下面 翻译区 / 对话区 的分隔条行为一致
         self.text_splitter = QSplitter(Qt.Vertical)
@@ -390,6 +392,8 @@ class MainWindow(QWidget):
             self.btn_monitor.blockSignals(False)
             self._monitor_timer.stop()
         self._last_frame_hash = None   # 换区域必须重置帧差分基线
+        self._diff_skip_count = 0
+        self._pending_arr = None
 
         self.btn_stop.setEnabled(True)  # 框选中允许按停止取消
 
@@ -417,6 +421,8 @@ class MainWindow(QWidget):
             self._last_translated = ""
             self._last_translated_norm = ""
             self._last_frame_hash = None
+            self._diff_skip_count = 0
+            self._pending_arr = None
             self._stabilizer.reset()
             self._pending_translate = ""
             return
@@ -484,11 +490,17 @@ class MainWindow(QWidget):
             return
 
         # 帧差分检测
-        if not self._frame_diff_changed(arr):
-            # 画面静止 → 字幕也没变。此时帧差分把后续帧都跳过了，
-            # 投票器永远凑不满票，必须把已攒的票强制结算，否则框选后无反应。
-            self._flush_pending_vote()
-            return   # 背景/字幕都没变，直接省掉这次 OCR
+        diff_changed = self._frame_diff_changed(arr)
+        if not diff_changed:
+            # 画面静止：计数器++，到阈值强制跑一次兜底（字幕在静止画面里换字也能抓到）
+            self._diff_skip_count += 1
+            if self._diff_skip_count < 5:
+                self._flush_pending_vote()
+                return  # 没到兜底阈值，省掉这次 OCR
+            # 到阈值了，强制放行一次
+            self._diff_skip_count = 0
+        else:
+            self._diff_skip_count = 0
 
         self._run_ocr(arr)
 
@@ -531,8 +543,9 @@ class MainWindow(QWidget):
 
     # ──────────────────────────────────────────────────────
     def _run_ocr(self, arr: np.ndarray):
-        # 上一轮还在跑就跳过这次（避免积压）
+        # 上一轮还在跑 → 把最新一帧暂存，跑完立刻补一次（不丢）
         if self._ocr_worker and self._ocr_worker.isRunning():
+            self._pending_arr = arr
             return
 
         self._ocr_worker = OcrWorker(self.ocr, arr)
@@ -576,6 +589,12 @@ class MainWindow(QWidget):
 
         # 每帧都尝试触发翻译（上一句还在译则等待下一帧，避免丢句）
         self._try_translate()
+
+        # ── 消费暂存帧：Worker 刚跑完，如果之前有排队的最新一帧，立刻跑 ──
+        if self._pending_arr is not None:
+            pending = self._pending_arr
+            self._pending_arr = None
+            self._run_ocr(pending)
 
     def _commit_confirmed(self, confirmed: str):
         """把投票器锁定的文本落到界面，并排队翻译。"""
@@ -688,6 +707,8 @@ class MainWindow(QWidget):
                 return
             self.btn_stop.setEnabled(True)
             self._last_frame_hash = None   # 启动时重置基线，第一帧永远跑
+            self._diff_skip_count = 0
+            self._pending_arr = None
             self._last_ocr_norm = ""       # 重置判重基准，重启后同一句也要能再显示
             self._last_translated_norm = ""
             self._stabilizer.reset()
