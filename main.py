@@ -307,13 +307,13 @@ class MainWindow(QWidget):
         # 不设 maximumHeight：高度交给下面嵌套的 QSplitter，用户可拖动调整
         self.ocr_edit = QTextEdit()
         self.ocr_edit.setReadOnly(True)
-        self.ocr_edit.setPlaceholderText("【原文】框选一个区域后会自动识别")
+        self.ocr_edit.setPlaceholderText("框选一个区域后会自动识别")
         self.ocr_edit.setStyleSheet("background:#f5f5f5;")
 
         # 翻译结果
         self.trans_edit = QTextEdit()
         self.trans_edit.setReadOnly(True)
-        self.trans_edit.setPlaceholderText("【译文】Ollama 流式翻译结果会边生成边显示")
+        self.trans_edit.setPlaceholderText("流式翻译结果会边生成边显示")
 
         # 原文 / 译文之间可拖动分隔：与下面 翻译区 / 对话区 的分隔条行为一致
         self.text_splitter = QSplitter(Qt.Vertical)

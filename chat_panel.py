@@ -190,7 +190,7 @@ class ChatPanel(QWidget):
         self.btn_send = QPushButton("发送", self)
         self.btn_send.clicked.connect(self.on_send)
 
-        self.chk_agent = QCheckBox("Agent 模式", self)
+        self.chk_agent = QCheckBox("Agent", self)
         self.chk_agent.setToolTip(
             "开启后输入会让 Agent 多步调用工具（run_command / 读文件 / OCR 等）。"
             "关闭则是普通单轮对话。")
