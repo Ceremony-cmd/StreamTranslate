@@ -260,11 +260,6 @@ class Agent:
                      tools_schemas: list[dict]) -> _AssistantReply:
         import config as _cfg
 
-        # Ollama 对 OpenAI function calling 的 role="tool" 消息和
-        # assistant.tool_calls 嵌套格式解析不稳——实测 qwen2.5:7b 在
-        # 第二次请求（有 role="tool"）时返回 400 "Value looks like object..."。
-        # 统一降级成 role="user" 带 [tool_result: 工具名] 前缀的纯格式，
-        # assistant.tool_calls 也展开成纯文本 content。
         normalized = [self._normalize_message_for_chat(m) for m in messages]
 
         payload = {
@@ -287,8 +282,22 @@ class Agent:
                 f"{_cfg.OLLAMA_HOST}/api/chat",
                 json=payload, timeout=120,
             )
+            if r.status_code >= 400:
+                body = r.text[:2000] if r.text else "(无响应体)"
+                msg_summary = "; ".join(
+                    f"[{m.get('role')}] len={len(str(m.get('content', '')))}"
+                    for m in messages
+                )
+                raise AgentLoopError(
+                    f"Ollama {r.status_code} {_cfg.OLLAMA_HOST}: {body}\n"
+                    f"[payload摘要] model={_cfg.OLLAMA_MODEL}  "
+                    f"msgs={len(messages)}  tools={len(tools_schemas)}\n"
+                    f"{msg_summary}"
+                )
             r.raise_for_status()
             data = r.json()
+        except AgentLoopError:
+            raise
         except requests.RequestException as e:
             raise AgentLoopError(f"Ollama 请求失败: {e}") from e
 
@@ -356,12 +365,16 @@ class Agent:
         api = self.translator.api_backend
         assert api is not None
 
-        # OpenAI 兼容 API 原生支持 role="tool" 和 assistant.tool_calls，
-        # 保持原生格式闭环，不要降级。
+        # 跟 _call_ollama 一样做消息降级：
+        # DeepSeek / 多数 OpenAI "兼容" API 在 tool_call 多步链路里对
+        # role="tool" 和 assistant.tool_calls 嵌套格式不完全兼容——
+        # 实测第一轮 tools 正常，第二轮混入 role="tool" 后返回 400。
+        # 降级成纯 user/assistant 格式最稳。
+        normalized = [self._normalize_message_for_chat(m) for m in messages]
 
         payload = {
             "model": api.model,
-            "messages": messages,
+            "messages": normalized,
             "stream": False,
             "temperature": 0.7,
         }
@@ -377,8 +390,24 @@ class Agent:
                 },
                 json=payload, timeout=120,
             )
-            r.raise_for_status()
+            if r.status_code >= 400:
+                body = r.text[:2000] if r.text else "(无响应体)"
+                # 请求 payload 摘要：model + messages 条数 + 每条 role + content 长度
+                msg_summary = "; ".join(
+                    f"[{m.get('role')}] len={len(str(m.get('content', '')))}"
+                    for m in messages
+                )
+                summary = (
+                    f"model={api.model}  msgs={len(messages)}  "
+                    f"tools={len(tools_schemas)}\n{msg_summary}"
+                )
+                raise AgentLoopError(
+                    f"API {r.status_code}  {api.base_url}: {body}\n"
+                    f"[payload摘要] {summary}"
+                )
             data = r.json()
+        except AgentLoopError:
+            raise
         except requests.RequestException as e:
             raise AgentLoopError(f"API 请求失败: {e}") from e
 
