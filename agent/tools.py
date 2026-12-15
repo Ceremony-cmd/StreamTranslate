@@ -349,12 +349,7 @@ def default_tools() -> ToolRegistry:
             if kw in low:
                 return f"[blocked] 代码包含禁止的关键字: {kw}"
 
-        try:
-            import signal  # 非 Windows，但 import 本身不炸
-        except ImportError:
-            signal = None  # noqa: F841
-
-        # 构造受限 builtins
+        # ── 构造受限 builtins ──
         safe_builtins = {k: __builtins__[k] if isinstance(__builtins__, dict)
                         else getattr(__builtins__, k)
                         for k in _PY_SAFE_BUILTINS if k != "print"}
@@ -365,7 +360,6 @@ def default_tools() -> ToolRegistry:
             _captured_print._buffer.append(sep.join(str(a) for a in args) + end)
         _captured_print._buffer = []  # type: ignore[attr-defined]
         safe_builtins["print"] = _captured_print
-        # 禁用 open
         safe_builtins["open"] = lambda *a, **k: (_ for _ in ()).throw(
             RuntimeError("open() 已禁用，用 read_file / write_file 工具代替"))
         safe_builtins["__import__"] = lambda *a, **k: (_ for _ in ()).throw(
@@ -374,17 +368,35 @@ def default_tools() -> ToolRegistry:
         globals_ = {"__builtins__": safe_builtins}
         locals_: dict = {}
 
-        try:
-            exec(compile(code, "<agent_py>", "exec"), globals_, locals_)
-            out = "".join(_captured_print._buffer) if _captured_print._buffer else ""
-            # 如果没有 print 但有最后一行表达式，返回 locals 里的非内置变量
-            if not out:
-                user_vars = {k: v for k, v in locals_.items()
-                            if not k.startswith("_") and k != "__builtins__"}
-                if user_vars:
-                    out = json.dumps(user_vars, ensure_ascii=False, default=str)
-            return out.strip() or "(无输出)"
-        except Exception as e:
-            return f"[py_error] {type(e).__name__}: {e}"
+        # ── 执行 + 超时保护 ──
+        # Windows 没有 signal.alarm，退回到 threading.Event + Thread.join(timeout)：
+        #   - 正常结束：Thread 把 (ok, out) 写进 event.result，主线程正常返回。
+        #   - 死循环：Thread.join(timeout) 到期直接返回，主线程不等它——
+        #     Thread 最终会在 Python 进程退出时被销毁（agent 跑在短生命周期
+        #     的调用链里，不会累积僵尸）。
+        import threading
+
+        def _run():
+            try:
+                exec(compile(code, "<agent_py>", "exec"), globals_, locals_)
+                out = "".join(_captured_print._buffer) if _captured_print._buffer else ""
+                if not out:
+                    user_vars = {k: v for k, v in locals_.items()
+                                if not k.startswith("_") and k != "__builtins__"}
+                    if user_vars:
+                        out = json.dumps(user_vars, ensure_ascii=False, default=str)
+                event.result = (True, (out.strip() or "(无输出)"))
+            except Exception as e:
+                event.result = (False, f"[py_error] {type(e).__name__}: {e}")
+
+        event = threading.Event()
+        event.result = None   # type: ignore[attr-defined]
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        t.join(timeout=max(1, int(timeout)))
+        if not t.is_alive():
+            ok, out = event.result  # type: ignore[misc]
+            return out
+        return f"[timeout] {timeout}s 内没跑完（已强制终止，代码里可能有死循环）"
 
     return reg

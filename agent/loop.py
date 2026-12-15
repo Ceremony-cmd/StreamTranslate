@@ -259,18 +259,21 @@ class Agent:
     def _call_ollama(self, messages: list[dict],
                      tools_schemas: list[dict]) -> _AssistantReply:
         import config as _cfg
-        # Ollama /api/chat 原生支持 role="tool" 和 assistant.tool_calls，
-        # 保持原生格式闭环，不要降级。
-        # 降级只作为 fallback（见 _call_with_fallback）。
+
+        # Ollama 对 OpenAI function calling 的 role="tool" 消息和
+        # assistant.tool_calls 嵌套格式解析不稳——实测 qwen2.5:7b 在
+        # 第二次请求（有 role="tool"）时返回 400 "Value looks like object..."。
+        # 统一降级成 role="user" 带 [tool_result: 工具名] 前缀的纯格式，
+        # assistant.tool_calls 也展开成纯文本 content。
+        normalized = [self._normalize_message_for_chat(m) for m in messages]
 
         payload = {
             "model": _cfg.OLLAMA_MODEL,
-            "messages": messages,
+            "messages": normalized,
             "stream": False,
             "options": {"temperature": 0.7, "num_ctx": 8192},
         }
         if tools_schemas:
-            # Ollama 用的是简化版 tools 格式（无 type/function 包装层）
             payload["tools"] = [
                 {
                     "type": "function",
