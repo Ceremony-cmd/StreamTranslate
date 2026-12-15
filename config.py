@@ -5,10 +5,16 @@ import os
 import shutil
 from pathlib import Path
 
-import torch
-
 # ── 设备 ──────────────────────────────────────────────────────
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+# torch 可能不存在（比如 rapidocr-onnxruntime 版不依赖 torch），延迟探测
+def _detect_device() -> str:
+    try:
+        import torch
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    except ImportError:
+        return "cpu"
+
+DEVICE = _detect_device()
 
 # ── OCR（EasyOCR）────────────────────────────────────────────
 # 英文字幕：只跑英语模型，最快最准

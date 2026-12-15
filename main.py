@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
     QApplication, QWidget, QPushButton, QTextEdit, QCheckBox,
     QVBoxLayout, QHBoxLayout, QSplitter,
 )
-from PyQt5.QtGui import QFont
+from PyQt5.QtGui import QFont, QIcon
 
 import config
 from screen_capture import RegionSelector, Region, get_dpi_ratio
@@ -25,6 +25,17 @@ from translator import Translator
 from llm_api import ApiClient
 from model_source import ModelSourcePanel
 from utils import log_err
+
+
+# ── PyInstaller 打包后的资源路径兼容 ──────────────────────────
+def _resource_path(rel: str) -> str:
+    """源码运行时返回 ./resources/xxx，打包后返回 _MEIPASS/resources/xxx。"""
+    try:
+        base = sys._MEIPASS  # PyInstaller 临时解压目录
+    except AttributeError:
+        base = "."
+    import os
+    return os.path.join(base, rel)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -232,6 +243,8 @@ class MainWindow(QWidget):
         super().__init__()
         self.setObjectName("MainWindow")
         self.setWindowTitle("流式屏幕翻译器")
+        ico_path = _resource_path("resources/app.ico")
+        self.setWindowIcon(QIcon(ico_path))
         self.resize(520, 720)
         self.setMinimumSize(420, 300)
 
