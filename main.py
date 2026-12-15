@@ -295,29 +295,39 @@ class MainWindow(QWidget):
         self.btn_select = QPushButton("框选")
         self.btn_select.setCheckable(True)
         self.btn_select.setFixedHeight(28)
+        self.btn_select.setFixedWidth(64)   # 统一宽度：刚好容纳 4 个中文字
         self.btn_select.setToolTip("进入框选模式；框选完自动进入实时监控")
         self.btn_select.clicked.connect(self.on_select_clicked)
         self.btn_select.toggled.connect(self._on_select_toggled)
 
         self.btn_stop = QPushButton("停止")
         self.btn_stop.setFixedHeight(28)
+        self.btn_stop.setFixedWidth(64)   # 与 btn_select 同宽
         self.btn_stop.setEnabled(False)
         self.btn_stop.setToolTip("停止监控 / 取消框选 / 清空区域（一键三用）")
         self.btn_stop.clicked.connect(self.on_stop)
 
         self.chk_chat = QCheckBox("对话框")
+        self.chk_chat.setFixedHeight(28)   # 与按钮同高，文字 baseline 对齐
         self.chk_chat.setChecked(False)   # 默认隐藏对话面板, 专注翻译时界面更清爽
         self.chk_chat.setToolTip("显示/隐藏下方对话面板")
         self.chk_chat.toggled.connect(self._on_chat_toggled)
 
         self.chk_float = QCheckBox("悬浮窗")
+        self.chk_float.setFixedHeight(28)   # 与按钮同高，文字 baseline 对齐
         self.chk_float.toggled.connect(self.on_float_toggled)
 
+        # 统一间距常量：所有元素之间、元素到窗口边缘都用这个值
+        _GAP = 6
+
         top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(_GAP)
+        # 左：按钮们；右：checkbox 紧挨（对话框 → 悬浮窗）
         top.addWidget(self.btn_select)
         top.addWidget(self.btn_stop)
-        top.addWidget(self.chk_chat)
         top.addStretch(1)
+        top.addWidget(self.chk_chat)
         top.addWidget(self.chk_float)
 
         # 模型来源面板（首次启动显示「选择模型来源」，选完显示状态）
@@ -351,7 +361,7 @@ class MainWindow(QWidget):
         self.translate_panel = QWidget(self)
         tp = QVBoxLayout(self.translate_panel)
         tp.setContentsMargins(0, 0, 0, 0)
-        tp.setSpacing(8)
+        tp.setSpacing(6)
         tp.addLayout(top)
         tp.addWidget(self.source_panel, stretch=0)
         tp.addWidget(self.text_splitter, stretch=1)
@@ -369,7 +379,7 @@ class MainWindow(QWidget):
         self.splitter.setSizes([360, 480])
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(6)
         layout.addWidget(self.splitter)
 
@@ -902,8 +912,8 @@ QCheckBox {
     spacing: 6px;
 }
 QCheckBox::indicator {
-    width: 16px;
-    height: 16px;
+    width: 14px;
+    height: 14px;
     border: 1px solid #a0a0a0;
     border-radius: 3px;
     background: white;
