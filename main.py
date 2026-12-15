@@ -738,14 +738,8 @@ class MainWindow(QWidget):
     # 悬浮窗
     # ──────────────────────────────────────────────────────
     def _on_chat_toggled(self, on: bool):
-        """勾选框控制对话面板显隐，同时重置 splitter 布局。"""
+        """隐藏 ChatPanel 时 translate_panel 保持原高度不变。"""
         self.chat_panel.setVisible(on)
-        if on:
-            # 显示后恢复对话面板大小
-            self.splitter.setSizes([360, 480])
-        else:
-            # 隐藏后翻译区拉满
-            self.splitter.setSizes([self.height(), 0])
 
     def on_float_toggled(self, on: bool):
         self._float_mode = on
