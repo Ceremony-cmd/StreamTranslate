@@ -625,8 +625,10 @@ class MainWindow(QWidget):
         if not self._pending_translate:
             return
         if self._translate_worker and self._translate_worker.isRunning():
-            return   # 上一句还在译，下一帧再试
+            return
         text = self._pending_translate
+        if text == self._last_translated:   # 防死循环 + 翻译失败时保住排队的新字幕
+            return
         self._pending_translate = ""
         self._last_translated = text
         self._run_translate(text)
@@ -704,11 +706,9 @@ class MainWindow(QWidget):
         self._try_translate()
 
     def _on_translate_failed(self, m: str):
-        self._last_translated = ""    # 失败就允许下一帧重试
-        self._last_translated_norm = ""
-        self._pending_translate = ""  # 翻译失败不锁死，下一条还能正常触发
+        # 什么都不清：_try_translate 里的 "text == _last_translated" 会挡住同一句死循环，
+        # 排队的新字幕（_pending_translate）自然会被后续 confirm 覆盖并消费。
         self.trans_edit.setPlainText(f"(翻译错误: {m})")
-        # 失败后也立刻检查有没有排队的新字幕
         self._try_translate()
 
     # ──────────────────────────────────────────────────────
