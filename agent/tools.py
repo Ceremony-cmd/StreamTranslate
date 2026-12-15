@@ -5,13 +5,17 @@
 """
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
-import shlex
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+
+import requests
 
 
 # ─────────────────────────────────────────────────────────────
@@ -235,5 +239,152 @@ def default_tools() -> ToolRegistry:
             return text.strip() or "(未识别到文字)"
         except Exception as e:
             return f"[ocr_error] {type(e).__name__}: {e}"
+
+    # ── http_get ──────────────────────────────────────────────
+    @reg.register(
+        name="http_get",
+        description=(
+            "发送 HTTP GET 请求并返回响应文本（带状态码和前几行响应头）。"
+            "仅用于公开可访问的 URL，不支持需要登录/cookie 的网站。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "要请求的完整 URL"},
+                "timeout": {"type": "integer", "description": "超时秒数，默认 15", "default": 15},
+                "max_bytes": {"type": "integer", "description": "最多返回多少字节响应体，默认 8000", "default": 8000},
+            },
+            "required": ["url"],
+        },
+    )
+    def http_get(url: str, timeout: int = 15, max_bytes: int = 8000) -> str:
+        if not url.startswith(("http://", "https://")):
+            return f"[bad_url] 必须以 http:// 或 https:// 开头: {url}"
+        try:
+            r = requests.get(url, timeout=timeout, allow_redirects=True,
+                             headers={"User-Agent": "Mozilla/5.0 TraeAgent"})
+            r.raise_for_status()
+            body = r.text[:max_bytes]
+            head_preview = "\n".join(
+                f"  {k}: {v}" for k, v in list(r.headers.items())[:8]
+            )
+            suffix = "" if len(r.text) <= max_bytes else f"\n... [truncated total {len(r.text)} chars]"
+            return (
+                f"[status {r.status_code}] {r.url}\n"
+                f"[headers]\n{head_preview}\n"
+                f"[body]\n{body}{suffix}"
+            ).strip()
+        except requests.RequestException as e:
+            return f"[http_error] {type(e).__name__}: {e}"
+
+    # ── screenshot_region ─────────────────────────────────────
+    @reg.register(
+        name="screenshot_region",
+        description=(
+            "对屏幕指定矩形区域截图，返回 base64 编码的 PNG 图片。"
+            "可传给 vision 模型看，或配合 ocr_region 工具做 OCR。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "description": "左上角 x 坐标"},
+                "y": {"type": "integer", "description": "左上角 y 坐标"},
+                "w": {"type": "integer", "description": "宽度（像素）"},
+                "h": {"type": "integer", "description": "高度（像素）"},
+            },
+            "required": ["x", "y", "w", "h"],
+        },
+    )
+    def screenshot_region(x: int, y: int, w: int, h: int) -> str:
+        try:
+            import mss
+            from PIL import Image
+            with mss.mss() as sct:
+                mon = {"left": x, "top": y, "width": w, "height": h}
+                shot = sct.grab(mon)
+                import numpy as np
+                arr = np.array(shot.rgb, dtype=np.uint8).reshape(h, w, 3)
+            img = Image.fromarray(arr, mode="RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            return f"[ok] {w}x{h} PNG base64 len={len(b64)}\n{b64[:120]}..."
+        except ImportError as e:
+            return f"[missing_dep] 请先 pip install mss pillow numpy ({e})"
+        except Exception as e:
+            return f"[screenshot_error] {type(e).__name__}: {e}"
+
+    # ── python_execute ────────────────────────────────────────
+    _PY_SAFE_BUILTINS = {
+        "abs", "all", "any", "bin", "bool", "chr", "complex", "dict",
+        "divmod", "enumerate", "filter", "float", "format", "frozenset",
+        "getattr", "hasattr", "hash", "hex", "int", "isinstance", "issubclass",
+        "iter", "len", "list", "map", "max", "min", "next", "oct", "ord",
+        "pow", "print", "range", "repr", "reversed", "round", "set", "slice",
+        "sorted", "str", "sum", "tuple", "type", "zip", "True", "False", "None",
+    }
+
+    @reg.register(
+        name="python_execute",
+        description=(
+            "在受限的 Python 沙箱里执行一段代码，捕获 stdout 返回。"
+            "用于做数学计算、数据转换、字符串处理等，比让我自己算更准确。"
+            "不支持 import、文件 IO、网络访问（用 http_get / read_file 代替）。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "要执行的 Python 代码（print 会被捕获）"},
+                "timeout": {"type": "integer", "description": "超时秒数，默认 10", "default": 10},
+            },
+            "required": ["code"],
+        },
+    )
+    def python_execute(code: str, timeout: int = 10) -> str:
+        # 安全检查：禁止 import / 文件写 / os 调用
+        forbidden = ("import ", "open(", "__import__", "subprocess",
+                     "os.", "sys.", "pathlib", "write(", "socket", "requests")
+        low = code.lower()
+        for kw in forbidden:
+            if kw in low:
+                return f"[blocked] 代码包含禁止的关键字: {kw}"
+
+        try:
+            import signal  # 非 Windows，但 import 本身不炸
+        except ImportError:
+            signal = None  # noqa: F841
+
+        # 构造受限 builtins
+        safe_builtins = {k: __builtins__[k] if isinstance(__builtins__, dict)
+                        else getattr(__builtins__, k)
+                        for k in _PY_SAFE_BUILTINS if k != "print"}
+        # 包装 print 捕获
+        def _captured_print(*args, **kwargs):
+            sep = kwargs.get("sep", " ")
+            end = kwargs.get("end", "\n")
+            _captured_print._buffer.append(sep.join(str(a) for a in args) + end)
+        _captured_print._buffer = []  # type: ignore[attr-defined]
+        safe_builtins["print"] = _captured_print
+        # 禁用 open
+        safe_builtins["open"] = lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError("open() 已禁用，用 read_file / write_file 工具代替"))
+        safe_builtins["__import__"] = lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError("import 已禁用"))
+
+        globals_ = {"__builtins__": safe_builtins}
+        locals_: dict = {}
+
+        try:
+            exec(compile(code, "<agent_py>", "exec"), globals_, locals_)
+            out = "".join(_captured_print._buffer) if _captured_print._buffer else ""
+            # 如果没有 print 但有最后一行表达式，返回 locals 里的非内置变量
+            if not out:
+                user_vars = {k: v for k, v in locals_.items()
+                            if not k.startswith("_") and k != "__builtins__"}
+                if user_vars:
+                    out = json.dumps(user_vars, ensure_ascii=False, default=str)
+            return out.strip() or "(无输出)"
+        except Exception as e:
+            return f"[py_error] {type(e).__name__}: {e}"
 
     return reg
