@@ -360,9 +360,20 @@ class Translator:
             except Exception as e:
                 log_err("Ollama 流式翻译失败: %s，切在线降级", e)
 
-        out = self._translate_online(text)
+        # 在线降级：如果用户配置了 API 后端，用它；否则静默返回空
+        if self.api_backend is not None:
+            try:
+                out = self.api_backend.chat(
+                    [{"role": "user", "content": self._build_prompt(text)}],
+                    on_chunk)
+            except Exception as e:
+                log_err("在线降级翻译也失败了: %s", e)
+                out = ""
+        else:
+            out = ""
         if out:
-            on_chunk(out)
+            out = _fix_preserved_names(text, out)
+            self._prev_source, self._prev_translation = text, out
         return out
 
     # ── Ollama 流式 ─────────────────────────────────────────

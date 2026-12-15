@@ -9,6 +9,16 @@ import re
 import sys
 from difflib import SequenceMatcher
 
+# ── 关键：onnxruntime 必须在导入任何 PyQt5 模块之前加载 ──
+# onnxruntime 的原生扩展 onnxruntime.capi._pybind_state 在 Qt 的 DLL 已经
+# 加载之后再去 import，会在 Windows 上触发 Access Violation (0xC0000005)。
+# RapidOCR 底层依赖 onnxruntime，所以这里抢先把它导入，让它的 DLL 先落地，
+# 后面 OcrEngine 在后台线程里再 import rapidocr_onnxruntime 就不会崩。
+try:
+    import onnxruntime  # noqa: F401
+except ImportError:
+    onnxruntime = None  # 未装 RapidOCR 依赖时也能正常启动到界面
+
 import mss
 import numpy as np
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, QPoint
