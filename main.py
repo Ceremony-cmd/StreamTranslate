@@ -295,14 +295,14 @@ class MainWindow(QWidget):
         self.btn_select = QPushButton("框选")
         self.btn_select.setCheckable(True)
         self.btn_select.setFixedHeight(28)
-        self.btn_select.setFixedWidth(64)   # 统一宽度：刚好容纳 4 个中文字
+        self.btn_select.setMinimumWidth(72)   # 最小宽度够装 4 个中文字（实时监控）
         self.btn_select.setToolTip("进入框选模式；框选完自动进入实时监控")
         self.btn_select.clicked.connect(self.on_select_clicked)
         self.btn_select.toggled.connect(self._on_select_toggled)
 
         self.btn_stop = QPushButton("停止")
         self.btn_stop.setFixedHeight(28)
-        self.btn_stop.setFixedWidth(64)   # 与 btn_select 同宽
+        self.btn_stop.setMinimumWidth(72)   # 与 btn_select 同最小宽度
         self.btn_stop.setEnabled(False)
         self.btn_stop.setToolTip("停止监控 / 取消框选 / 清空区域（一键三用）")
         self.btn_stop.clicked.connect(self.on_stop)
