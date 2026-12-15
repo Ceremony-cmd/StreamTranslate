@@ -94,8 +94,6 @@ class _InputEdit(QTextEdit):
 class ChatPanel(QWidget):
     def __init__(self, translator: Translator, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("与 Qwen 对话")
-        self.resize(640, 580)
 
         self.translator = translator
         # 图片识别专用引擎：中英混合（截图/文档图里中文多）
@@ -117,7 +115,7 @@ class ChatPanel(QWidget):
         self.view = QTextEdit(self)
         self.view.setReadOnly(True)
         self.view.setPlaceholderText(
-            "和本地 Qwen 对话，可以上传图片或截屏")
+            "和模型对话，可以上传图片或截屏")
 
         # 附件预览条（有附件时才显示）
         self.att_bar = QWidget(self)

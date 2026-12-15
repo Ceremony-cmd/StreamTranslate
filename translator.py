@@ -15,6 +15,7 @@ from typing import Callable
 import requests
 
 import config
+from llm_api import ApiClient
 from utils import log_info, log_warn, log_err
 
 
@@ -102,11 +103,16 @@ class OllamaNotReady(RuntimeError):
 # ─────────────────────────────────────────────────────────────
 # 服务拉活
 # ─────────────────────────────────────────────────────────────
+_server_started_by_us = False   # 本程序是否亲手拉起过 ollama serve
+
+
 def ensure_server_running(timeout_s: float = 20.0) -> bool:
     """确保 ollama serve 在 config.OLLAMA_HOST 上响应。
 
     返回 True 表示已经活着（可能是刚启动的，也可能本来就在）。
     """
+    global _server_started_by_us
+
     if _probe():
         return True
 
@@ -128,6 +134,7 @@ def ensure_server_running(timeout_s: float = 20.0) -> bool:
             stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,   # Windows：独立进程，随主程序关
         )
+        _server_started_by_us = True
     except Exception as e:
         log_err("ollama serve 启动失败: %s", e)
         return False
@@ -140,6 +147,46 @@ def ensure_server_running(timeout_s: float = 20.0) -> bool:
         time.sleep(0.5)
     log_err("ollama serve 启动超时（%.1fs）", timeout_s)
     return False
+
+
+def stop_ollama():
+    """关闭本程序拉起的 ollama serve（若存在），释放进程与显存。"""
+    global _server_started_by_us
+    if not _server_started_by_us:
+        return
+    _server_started_by_us = False
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "ollama.exe"],
+            capture_output=True, timeout=10,
+        )
+        log_info("已停止 ollama serve")
+    except Exception as e:
+        log_warn("停止 ollama 失败（忽略）: %s", e)
+
+
+def prepare_local() -> tuple[bool, str]:
+    """确保本地 Ollama 就绪：已安装 → serve 已启动 → 模型已部署。
+
+    返回 (是否成功, 模型名或失败原因)。
+    """
+    bin_path = config.resolve_ollama_bin()
+    if bin_path is None:
+        return False, "未检测到 Ollama 安装（请先下载并解压 Ollama）"
+
+    if not ensure_server_running():
+        return False, "Ollama 服务未能启动"
+
+    try:
+        r = requests.get(f"{config.OLLAMA_HOST}/api/tags", timeout=2)
+        models = {m["name"] for m in r.json().get("models", [])}
+    except Exception:
+        models = set()
+
+    if config.OLLAMA_MODEL not in models:
+        return False, f"模型 {config.OLLAMA_MODEL} 未部署（请先 ollama pull {config.OLLAMA_MODEL}）"
+
+    return True, config.OLLAMA_MODEL
 
 
 def _probe() -> bool:
@@ -160,10 +207,29 @@ class Translator:
         self.host = host or config.OLLAMA_HOST
         self.model = model or config.OLLAMA_MODEL
         self._ollama_alive: bool | None = None   # None=未探测
+        # API 后端（选「调用 API」时启用，否则 None）
+        self.api_backend: ApiClient | None = None
+        self.mode: str = "ollama"   # "ollama" | "api"
+
+    # ── 切换模型来源 ──────────────────────────────────────
+    def use_ollama(self):
+        self.mode = "ollama"
+        self.api_backend = None
+        self.model = config.OLLAMA_MODEL
+        self._ollama_alive = None
+
+    def use_api(self, api_key: str, base_url: str, model: str):
+        self.api_backend = ApiClient(api_key, base_url, model)
+        self.mode = "api"
+        self.model = model
+        self._ollama_alive = None
 
     # ── 对外状态查询（给 UI 显示） ────────────────────────
     def status_text(self) -> str:
         """返回给 UI 用的一行状态文本。"""
+        if self.mode == "api" and self.api_backend is not None:
+            return f"✓ {self.model}（API）"
+
         alive = self._probe_ollama(force=True)
         if not alive:
             bin_path = config.resolve_ollama_bin()
@@ -212,6 +278,13 @@ class Translator:
         """流式翻译：每拿到一段增量就回调 on_chunk，最后返回完整译文。"""
         if not text or not text.strip():
             return ""
+
+        # API 模式：直接走 OpenAI 兼容接口
+        if self.mode == "api" and self.api_backend is not None:
+            raw = self.api_backend.chat(
+                [{"role": "user", "content": self._build_prompt(text)}],
+                on_chunk)
+            return _fix_preserved_names(text, raw)
 
         if ensure_server_running():
             try:
@@ -289,6 +362,11 @@ class Translator:
         """
         if not messages:
             return ""
+
+        # API 模式
+        if self.mode == "api" and self.api_backend is not None:
+            return self.api_backend.chat(messages, on_chunk)
+
         if not ensure_server_running():
             raise OllamaNotReady(
                 "Ollama 服务没起来。请先运行 ollama serve，"

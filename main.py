@@ -11,7 +11,7 @@ import mss
 import numpy as np
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, QPoint
 from PyQt5.QtWidgets import (
-    QApplication, QWidget, QPushButton, QTextEdit, QCheckBox, QLabel,
+    QApplication, QWidget, QPushButton, QTextEdit, QCheckBox,
     QVBoxLayout, QHBoxLayout, QSplitter,
 )
 from PyQt5.QtGui import QFont
@@ -20,6 +20,8 @@ import config
 from screen_capture import RegionSelector, Region, get_dpi_ratio
 from ocr_engine import OcrEngine
 from translator import Translator
+from llm_api import ApiClient
+from model_source import ModelSourcePanel
 from utils import log_err
 
 
@@ -63,6 +65,41 @@ class TranslateWorker(QThread):
             self.failed.emit(str(e))
 
 
+class LocalSetupWorker(QThread):
+    """本地部署：搜本机 Ollama → 启动 → 校验模型，返回 (成功?, 模型名/原因)。"""
+    done = pyqtSignal(bool, str)
+
+    def run(self):
+        try:
+            import translator as _t
+            ok, msg = _t.prepare_local()
+            self.done.emit(ok, msg)
+        except Exception as e:
+            log_err("本地模型准备失败: %s", e)
+            self.done.emit(False, str(e))
+
+
+class ApiValidateWorker(QThread):
+    """调用 API：用密钥打一次最小请求校验可用性，返回 (成功?, 模型名/原因)。"""
+    done = pyqtSignal(bool, str)
+
+    def __init__(self, api_key: str):
+        super().__init__()
+        self.api_key = api_key
+
+    def run(self):
+        try:
+            c = ApiClient(self.api_key, config.API_BASE_URL, config.API_MODEL)
+            ok, msg = c.validate()
+            if ok:
+                self.done.emit(True, config.API_MODEL)
+            else:
+                self.done.emit(False, msg)
+        except Exception as e:
+            log_err("API 校验失败: %s", e)
+            self.done.emit(False, str(e))
+
+
 # ─────────────────────────────────────────────────────────────
 # 主窗口
 # ─────────────────────────────────────────────────────────────
@@ -87,7 +124,9 @@ class MainWindow(QWidget):
         self._float_mode = False
         self._dragging = False
         self._drag_offset = QPoint()
-        self._status_worker = None        # 状态探活线程（关窗时要等它结束）
+        self._local_worker = None         # 本地部署线程（关窗时等它结束）
+        self._api_worker = None           # API 校验线程（关窗时等它结束）
+        self._pending_api_key = ""        # 校验期间暂存的密钥
 
         self._last_ocr_text = ""          # 界面去抖：文本没变就不刷新
         self._last_translated = ""        # 最近一次送去翻译的原文，避免重复调 LLM
@@ -117,11 +156,6 @@ class MainWindow(QWidget):
         self.btn_monitor.setEnabled(False)
         self.btn_monitor.toggled.connect(self.on_monitor_toggled)
 
-        self.btn_refresh_status = QPushButton("状态")
-        self.btn_refresh_status.setFixedHeight(28)
-        self.btn_refresh_status.setToolTip("重新探测 Ollama 状态")
-        self.btn_refresh_status.clicked.connect(self.refresh_translator_status)
-
         self.chk_float = QCheckBox("悬浮窗")
         self.chk_float.toggled.connect(self.on_float_toggled)
 
@@ -129,21 +163,15 @@ class MainWindow(QWidget):
         top.addWidget(self.btn_select)
         top.addWidget(self.btn_stop)
         top.addWidget(self.btn_monitor)
-        top.addWidget(self.btn_refresh_status)
         top.addStretch(1)
         top.addWidget(self.chk_float)
 
-        # Ollama / 翻译服务状态条（只读，自动刷新）
-        self.lbl_status = QTextEdit()
-        self.lbl_status.setReadOnly(True)
-        self.lbl_status.setMaximumHeight(45)
-        self.lbl_status.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.lbl_status.setStyleSheet(
-            "background:#fffbe6; border:1px solid #e6d6a6; border-radius:4px;"
-            "padding:4px; font:10pt 'Microsoft YaHei';"
-        )
-        self.lbl_status.setPlaceholderText("点右侧「状态」或首次翻译时自动探测 Ollama")
-        self.refresh_translator_status()
+        # 模型来源面板（首次启动显示「选择模型来源」，选完显示状态）
+        self.source_panel = ModelSourcePanel()
+        self.source_panel.local_requested.connect(self._on_local_requested)
+        self.source_panel.api_requested.connect(self._on_api_requested)
+        self.source_panel.api_key_submitted.connect(self._on_api_key_submitted)
+        self.source_panel.back_requested.connect(self._on_back_requested)
 
         # OCR 原文（只读，因为结果来自实时识别）
         self.ocr_edit = QTextEdit()
@@ -163,7 +191,7 @@ class MainWindow(QWidget):
         tp.setContentsMargins(0, 0, 0, 0)
         tp.setSpacing(8)
         tp.addLayout(top)
-        tp.addWidget(self.lbl_status, stretch=0)
+        tp.addWidget(self.source_panel, stretch=0)
         tp.addWidget(self.ocr_edit, stretch=0)
         tp.addWidget(self.trans_edit, stretch=1)
 
@@ -383,43 +411,57 @@ class MainWindow(QWidget):
         self.ocr_edit.setPlainText(f"(OCR 错误: {m})")
 
     # ──────────────────────────────────────────────────────
-    def refresh_translator_status(self):
-        """立即探活并刷新状态条（在后台线程跑，避免卡 UI）。"""
-        self.lbl_status.setPlainText("探测 Ollama …")
-        self.btn_refresh_status.setEnabled(False)
+    # 模型来源选择
+    # ──────────────────────────────────────────────────────
+    def _on_local_requested(self):
+        self.source_panel.show_loading("启动 Ollama 中…")
+        if self._local_worker is not None and self._local_worker.isRunning():
+            return
+        self._local_worker = LocalSetupWorker()
+        self._local_worker.done.connect(self._on_local_result)
+        self._local_worker.start()
 
-        class _StatusWorker(QThread):
-            result = pyqtSignal(str)
-            def run(self):
-                try:
-                    import translator as _t
-                    self.result.emit(_t.Translator().status_text())
-                except Exception as e:
-                    self.result.emit(f"(状态探测异常: {e})")
-
-        self._status_worker = _StatusWorker(self)
-        self._status_worker.result.connect(self._on_status_ready)
-        self._status_worker.finished.connect(lambda: self.btn_refresh_status.setEnabled(True))
-        self._status_worker.start()
-
-    def _on_status_ready(self, text: str):
-        if text.startswith("✓"):
-            color = "#2e7d32"
-        elif text.startswith("⚠"):
-            color = "#b06000"
+    def _on_local_result(self, ok: bool, msg: str):
+        if ok:
+            self.translator.use_ollama()
+            self.source_panel.show_ok(f"✓ Ollama OK · {msg}")
         else:
-            color = "#444"
-        self.lbl_status.setPlainText(text)
-        self.lbl_status.setStyleSheet(
-            f"background:#fffbe6; border:1px solid #e6d6a6; border-radius:4px;"
-            f"padding:4px; font:10pt 'Microsoft YaHei'; color:{color};"
-        )
+            self.source_panel.show_fail(f"Ollama 探测失败：{msg}")
+
+    def _on_api_requested(self):
+        self.source_panel.show_api_input()
+
+    def _on_api_key_submitted(self, key: str):
+        key = (key or "").strip()
+        if not key:
+            self.source_panel.show_fail("请输入有效的 API Key")
+            return
+        self._pending_api_key = key
+        self.source_panel.show_api_loading()
+        if self._api_worker is not None and self._api_worker.isRunning():
+            return
+        self._api_worker = ApiValidateWorker(key)
+        self._api_worker.done.connect(self._on_api_result)
+        self._api_worker.start()
+
+    def _on_api_result(self, ok: bool, msg: str):
+        if ok:
+            self.translator.use_api(self._pending_api_key, config.API_BASE_URL, msg)
+            self.source_panel.show_ok(f"✓ {msg}")
+        else:
+            self.source_panel.show_fail(f"API 调用失败：{msg}")
+
+    def _on_back_requested(self):
+        """返回「选择模型来源」；若之前选了本地，则顺手关掉 ollama 释放资源。"""
+        if self.translator.mode == "ollama":
+            import translator as _t
+            _t.stop_ollama()
+        self.translator.use_ollama()
+        self.source_panel.show_choose()
 
     # ──────────────────────────────────────────────────────
     def _run_translate(self, text: str):
         self.trans_edit.clear()
-        # 翻译前顺便刷一下状态条（模型 pull 好后这里会变成 ✓）
-        self.refresh_translator_status()
         self._translate_worker = TranslateWorker(self.translator, text)
         self._translate_worker.chunk.connect(self._on_translate_chunk)
         self._translate_worker.done.connect(self._on_translate_done)
@@ -491,7 +533,8 @@ class MainWindow(QWidget):
     def closeEvent(self, e):
         self._monitor_timer.stop()
         # 等后台线程收尾，避免 QThread 运行中被析构
-        for w in (self._ocr_worker, self._translate_worker, self._status_worker):
+        for w in (self._ocr_worker, self._translate_worker,
+                  self._local_worker, self._api_worker):
             if w is not None and w.isRunning():
                 w.wait(3000)
         self.chat_panel.shutdown()
@@ -500,6 +543,11 @@ class MainWindow(QWidget):
 
 def main():
     app = QApplication(sys.argv)
+    # Win11 系统默认字体
+    # Segoe UI 是 Win11 通用界面的标准西文字体；它不包含中文 glyph，
+    # Qt 在 Windows (DirectWrite) 下会自动通过系统 font-linking
+    # 为中文字符切到 Microsoft YaHei UI —— 这正是 Win11 原生应用的做法
+    app.setFont(QFont("Segoe UI", 9))
     w = MainWindow()
     w.show()
     sys.exit(app.exec_())
