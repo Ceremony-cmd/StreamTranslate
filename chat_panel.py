@@ -181,13 +181,17 @@ class ChatPanel(QWidget):
         self.input.submitted.connect(self.on_send)
 
         self.btn_upload = QPushButton("上传图片", self)
+        self.btn_upload.setFixedWidth(64)   # 与主窗口顶部按钮同宽
         self.btn_upload.clicked.connect(self.on_upload_image)
         self.btn_shot = QPushButton("截屏", self)
+        self.btn_shot.setFixedWidth(64)   # 与主窗口顶部按钮同宽
         self.btn_shot.setToolTip("框选屏幕区域，作为图片附加到问题")
         self.btn_shot.clicked.connect(self.on_capture_region)
         self.btn_clear = QPushButton("清空历史", self)
+        self.btn_clear.setFixedWidth(64)   # 与主窗口顶部按钮同宽
         self.btn_clear.clicked.connect(self.on_clear_history)
         self.btn_send = QPushButton("发送", self)
+        self.btn_send.setFixedWidth(64)   # 与主窗口顶部按钮同宽
         self.btn_send.clicked.connect(self.on_send)
 
         self.chk_agent = QCheckBox("Agent", self)

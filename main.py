@@ -391,8 +391,12 @@ class MainWindow(QWidget):
         self.btn_drag = QPushButton("⋯", self)
         self.btn_drag.setFixedSize(22, 22)
         self.btn_drag.move(self.width() - 30, 4)
-        self.btn_drag.setStyleSheet("QPushButton{border:none;color:#888;}")
+        self.btn_drag.setStyleSheet(
+            "QPushButton{border:none;background:transparent;color:#888;}"
+            "QPushButton:hover{color:#555;}"
+        )
         self.btn_drag.setCursor(Qt.SizeAllCursor)
+        self.btn_drag.setAttribute(Qt.WA_TransparentForMouseEvents)
 
         # 应用对话框勾选初始状态
         # setChecked 在 connect 之前, 信号漏发了; 另外此时 Qt 还没把 resize(520,720)
