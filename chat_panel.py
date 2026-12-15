@@ -430,7 +430,7 @@ class ChatPanel(QWidget):
             self.tool_log.hide()
 
     def _start_agent(self, user_input: str):
-        self._set_busy(True, "Agent 运行中…")
+        self._set_busy(True, "运行中…")
         self._append_prefix("Agent", "#6a1b9a")
 
         self._agent_worker = _AgentWorker(self._agent, user_input, self)

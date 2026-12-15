@@ -321,3 +321,7 @@ class Agent:
             name = func.get("name", "")
             args = _parse_arguments(func.get("arguments", "{}"))
             tool_calls.append(_ToolCall(name=name, args=args))
+
+        return _AssistantReply(content=content,
+                               tool_calls=tool_calls or None)
+
