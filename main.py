@@ -77,11 +77,63 @@ def _is_same_sentence(prev_norm: str, cur_norm: str,
     return _levenshtein(prev_norm, cur_norm) <= limit
 
 
+class SubtitleStabilizer:
+    """跨帧共识投票：把同一句字幕的多帧 OCR 结果做众数投票。
+
+    电影字幕在运动背景下，单帧可能受运动模糊 / 画面闪烁 / 压缩伪影影响
+    而识别出错；但同一句字幕静止不动，正确文本在连续多帧里出现次数最多，
+    随机错误每帧都不同。攒到共识（或帧数用尽）才一次性锁死输出，
+    锁死后直到下一句出现前都不再变化——既"识别正确一次"，又"保持不变"。
+    """
+
+    def __init__(self, min_agreement: int | None = None,
+                 max_frames: int | None = None):
+        self.min_agreement = min_agreement or config.OCR_VOTE_MIN_AGREEMENT
+        self.max_frames = max_frames or config.OCR_VOTE_MAX_FRAMES
+        self.reset()
+
+    def reset(self):
+        self._locked_norm = ""
+        self._locked_raw = ""
+        self._votes: dict[str, list] = {}   # norm -> [raw, count, conf_sum]
+        self._frames = 0
+
+    def feed(self, raw: str, norm: str, conf: float) -> str | None:
+        """喂入一帧 OCR 结果，返回 (锁定的文本 | None)。
+
+        None 表示还没到输出时机：要么还在攒票，要么就是当前已锁定的同一句
+        （含空格/标点抖动），此时调用方应保持上一句显示不变。
+        """
+        if self._locked_norm and _is_same_sentence(self._locked_norm, norm):
+            return None   # 还是同一句（或它的抖动）→ 维持锁定，不重新投票
+
+        entry = self._votes.get(norm)
+        if entry is None:
+            entry = [raw, 0, 0.0]
+            self._votes[norm] = entry
+        entry[1] += 1
+        entry[2] += conf
+        self._frames += 1
+
+        # 票数优先，票数相同取平均置信度更高者（更可信）
+        best_norm, (best_raw, cnt, conf_sum) = max(
+            self._votes.items(),
+            key=lambda kv: (kv[1][1], kv[1][2] / kv[1][1]))
+
+        if cnt >= self.min_agreement or self._frames >= self.max_frames:
+            self._locked_norm = best_norm
+            self._locked_raw = best_raw
+            self._votes.clear()
+            self._frames = 0
+            return best_raw
+        return None
+
+
 # ─────────────────────────────────────────────────────────────
 # 两个后台 Worker
 # ─────────────────────────────────────────────────────────────
 class OcrWorker(QThread):
-    done = pyqtSignal(str)
+    done = pyqtSignal(str, float)   # (文本, 平均置信度)
     failed = pyqtSignal(str)
 
     def __init__(self, engine: OcrEngine, arr: np.ndarray):
@@ -91,8 +143,8 @@ class OcrWorker(QThread):
 
     def run(self):
         try:
-            text = self.engine.extract_arr(self.arr)
-            self.done.emit(text or "(无文字)")
+            text, conf = self.engine.extract_arr_with_conf(self.arr)
+            self.done.emit(text or "(无文字)", conf)
         except Exception as e:
             log_err("OCR 崩: %s", e)
             self.failed.emit(str(e))
@@ -185,6 +237,8 @@ class MainWindow(QWidget):
         self._last_translated = ""        # 最近一次送去翻译的原文，避免重复调 LLM
         self._last_translated_norm = ""   # 上面那句的归一化形式（判重用）
         self._last_frame_hash: bytes | None = None   # 帧差分：背景没变就跳过 OCR
+        self._stabilizer = SubtitleStabilizer()      # 跨帧共识投票，识别一次正确并锁死
+        self._pending_translate = ""      # 已确认待翻译的句子（worker 忙时下一帧重试）
 
         self._dpi_ratio = get_dpi_ratio()
 
@@ -343,6 +397,8 @@ class MainWindow(QWidget):
             self._last_translated = ""
             self._last_translated_norm = ""
             self._last_frame_hash = None
+            self._stabilizer.reset()
+            self._pending_translate = ""
             return
 
         # 空闲状态：清空区域，回到刚启动
@@ -356,6 +412,8 @@ class MainWindow(QWidget):
         self._last_translated = ""
         self._last_translated_norm = ""
         self._last_frame_hash = None
+        self._stabilizer.reset()
+        self._pending_translate = ""
 
     def _hide_for_selector(self):
         self.hide()
@@ -374,6 +432,8 @@ class MainWindow(QWidget):
         self._last_translated = ""
         self._last_translated_norm = ""
         self._last_frame_hash = None
+        self._stabilizer.reset()
+        self._pending_translate = ""
         self.ocr_edit.clear()
         self.trans_edit.clear()
         self.btn_stop.setEnabled(True)
@@ -457,7 +517,7 @@ class MainWindow(QWidget):
         self._ocr_worker.failed.connect(self._on_ocr_failed)
         self._ocr_worker.start()
 
-    def _on_ocr_done(self, text: str):
+    def _on_ocr_done(self, text: str, conf: float = 0.0):
         text = (text or "").strip()
         if not text or text == "(无文字)":
             # 空帧不清屏：单帧漏检不应把上一句擦掉，否则界面会闪
@@ -465,22 +525,24 @@ class MainWindow(QWidget):
 
         cur_norm = _normalize_for_compare(text)
 
-        # 结果层去抖：归一化后相同 / 只差一两个字符 → 同一句的抖动，不刷新界面
-        if text != self._last_ocr_text and not _is_same_sentence(
-                self._last_ocr_norm, cur_norm):
-            self.ocr_edit.setPlainText(text)
-            self._last_ocr_text = text
-        self._last_ocr_norm = cur_norm
+        # 跨帧共识投票：同一句攒够共识才输出；未锁定时保持上一句显示不变
+        confirmed = self._stabilizer.feed(text, cur_norm, conf)
+        if confirmed is not None:
+            self.ocr_edit.setPlainText(confirmed)
+            self._last_ocr_text = confirmed
+            self._pending_translate = confirmed
 
-        # 同一句字幕只翻译一次（同样按归一化 + 编辑距离判定）
-        if _is_same_sentence(self._last_translated_norm, cur_norm):
+        # 每帧都尝试触发翻译（上一句还在译则等待下一帧，避免丢句）
+        self._try_translate()
+
+    def _try_translate(self):
+        if not self._pending_translate:
             return
-        # 上一轮还没译完就跳过，下一帧会再判定一次（此时它还不会被误判成重复）
         if self._translate_worker and self._translate_worker.isRunning():
-            return
-
+            return   # 上一句还在译，下一帧再试
+        text = self._pending_translate
+        self._pending_translate = ""
         self._last_translated = text
-        self._last_translated_norm = cur_norm
         self._run_translate(text)
 
     def _on_ocr_failed(self, m: str):
@@ -556,6 +618,7 @@ class MainWindow(QWidget):
     def _on_translate_failed(self, m: str):
         self._last_translated = ""    # 失败就允许下一帧重试
         self._last_translated_norm = ""
+        self._pending_translate = ""  # 翻译失败不锁死，下一条还能正常触发
         self.trans_edit.setPlainText(f"(翻译错误: {m})")
 
     # ──────────────────────────────────────────────────────
@@ -572,6 +635,8 @@ class MainWindow(QWidget):
             self._last_frame_hash = None   # 启动时重置基线，第一帧永远跑
             self._last_ocr_norm = ""       # 重置判重基准，重启后同一句也要能再显示
             self._last_translated_norm = ""
+            self._stabilizer.reset()
+            self._pending_translate = ""
             self._monitor_timer.start()
             self.tick_monitor()
         else:

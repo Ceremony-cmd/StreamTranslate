@@ -60,7 +60,11 @@ _EN_TO_ZH_EXAMPLES = (
     "原文：Genshin Impact just dropped a new version.\n"
     "译文：Genshin Impact 刚更新了新版本。\n"
     "原文：This place... it feels like home.\n"
-    "译文：这地方……像家一样。\n\n"
+    "译文：这地方……像家一样。\n"
+    "原文：You're pulling my leg, right?\n"
+    "译文：你在耍我吧？\n"
+    "原文：Cut him some slack, he's just a kid.\n"
+    "译文：饶了他吧，他只是个孩子。\n\n"
 )
 
 _ZH_TO_EN_EXAMPLES = (
@@ -71,7 +75,11 @@ _ZH_TO_EN_EXAMPLES = (
     "原文：这地方……像家一样。\n"
     "译文：This place... it feels like home.\n"
     "原文：别开玩笑了，这根本不可能！\n"
-    "译文：Don't be ridiculous. That's impossible!\n\n"
+    "译文：Don't be ridiculous. That's impossible!\n"
+    "原文：你在耍我吧？\n"
+    "译文：You're pulling my leg, right?\n"
+    "原文：饶了他吧，他只是个孩子。\n"
+    "译文：Cut him some slack, he's just a kid.\n\n"
 )
 
 
@@ -256,6 +264,9 @@ class Translator:
         # API 后端（选「调用 API」时启用，否则 None）
         self.api_backend: ApiClient | None = None
         self.mode: str = "ollama"   # "ollama" | "api"
+        # 上下句语境：上一句原文/译文，供 prompt 保持对话连贯与角色语气一致
+        self._prev_source = ""
+        self._prev_translation = ""
 
     # ── 切换模型来源 ──────────────────────────────────────
     def use_ollama(self):
@@ -330,7 +341,9 @@ class Translator:
             raw = self.api_backend.chat(
                 [{"role": "user", "content": self._build_prompt(text)}],
                 on_chunk)
-            return _fix_preserved_names(text, raw)
+            out = _fix_preserved_names(text, raw)
+            self._prev_source, self._prev_translation = text, out
+            return out
 
         if ensure_server_running():
             try:
@@ -353,12 +366,12 @@ class Translator:
         return out
 
     # ── Ollama 流式 ─────────────────────────────────────────
-    @staticmethod
-    def _build_prompt(text: str) -> str:
+    def _build_prompt(self, text: str) -> str:
         """构造翻译 prompt：角色 + 硬性规则 + 按语向选择的 few-shot 示范。
 
         prompt 里必须同时给出「人名/作品名原样保留」规则和对应示例，
         否则 qwen2.5 的内置先验会把 Lena-san 译成「莱娜酱」。
+        电影字幕是连续对话，额外带上上一句作语境，保持角色语气/人称指代连贯。
         """
         to_chinese = not _is_chinese_source(text)   # 源文是英文 → 译中文，反之亦然
         if to_chinese:
@@ -370,8 +383,17 @@ class Translator:
             len_rule = "英文单行不超过 42 个字符"
             examples = _ZH_TO_EN_EXAMPLES
 
+        # 上下句语境（若存在）：帮助保持对话连贯，不要求照抄
+        context_block = ""
+        if self._prev_source:
+            context_block = (
+                "【上一句（仅供保持对话连贯与角色语气一致，不要照搬）】\n"
+                f"原文：{self._prev_source}\n"
+                f"译文：{self._prev_translation}\n\n"
+            )
+
         return (
-            "你是资深影视字幕译者，精通中英互译。\n"
+            "你是资深影视字幕译者，精通中英互译，擅长把握电影对白的口语语气。\n"
             "下面是从屏幕上 OCR 得到的一段字幕，可能有识别错字、错误断行、缺失或错误标点。\n"
             f"请把它翻译成{target}。\n\n"
             "【硬性规则】\n"
@@ -393,8 +415,13 @@ class Translator:
             "避免书面腔，避免「XX 表示」「XX 说道」这类旁白式表达。\n"
             "6. 行数与原文一致，原文几行译文就几行；" + len_rule + "。\n"
             "7. 保留原文语气（疑问、感叹、犹豫、语气强弱、脏话强度），不要自行增删标点。\n"
-            "8. 遇到俚语、双关、文化梗时优先保证意思准确，用最简短的目标语言表达，不硬凑字面直译。\n\n"
+            "8. 遇到俚语、双关、文化梗时优先保证意思准确，用最简短的目标语言表达，不硬凑字面直译。\n"
+            "9. 字幕是连续对话中的一句：结合上一句的语境翻译，人称指代（他/她/它/他们）、"
+            "敬语程度、说话口吻要与上下文保持一致；上下文没提到的信息不要脑补。\n"
+            "10. 俚语、习语、流行语、脏话要译出它实际表达的语气和含义，优先找目标语言里"
+            "对等的口语说法；没有对等说法时用最自然的口语把意思说出来，切忌逐字硬译。\n\n"
             "【示例】\n" + examples +
+            context_block +
             f"\n【待译原文】\n{text}\n\n【译文】"
         )
 
@@ -427,7 +454,9 @@ class Translator:
                 if data.get("done"):
                     break
         raw = "".join(parts).strip()
-        return _fix_preserved_names(text, raw)
+        out = _fix_preserved_names(text, raw)
+        self._prev_source, self._prev_translation = text, out
+        return out
 
     # ── 多轮对话（/api/chat）─────────────────────────────────
     def chat_stream(self, messages: list[dict],

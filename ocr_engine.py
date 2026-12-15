@@ -156,6 +156,16 @@ class OcrEngine:
 
     # ── 主入口 ──────────────────────────────────────────────
     def extract_arr(self, arr: np.ndarray) -> str:
+        """识别一帧，返回文本（不带置信度，兼容旧调用）。"""
+        text, _conf = self.extract_arr_with_conf(arr)
+        return text
+
+    def extract_arr_with_conf(self, arr: np.ndarray) -> tuple[str, float]:
+        """识别一帧，返回 (文本, 平均置信度)。
+
+        平均置信度供上层做跨帧投票时加权：同一句字幕的多次识别里，
+        置信度更高的那一版更可信。
+        """
         if not isinstance(arr, np.ndarray):
             raise TypeError(f"不支持的输入类型: {type(arr)}")
         self._lazy_init()
@@ -182,9 +192,12 @@ class OcrEngine:
 
         lines = [self._fix_punct(t) for t, _ in merged]
 
-        log_info("OCR: %d 行 (raw=%d kept=%d)",
-                 len(lines), len(results), len(kept))
-        return "\n".join(lines)
+        avg_conf = (float(np.mean([c for _, c in merged]))
+                    if merged else 0.0)
+
+        log_info("OCR: %d 行 (raw=%d kept=%d conf=%.2f)",
+                 len(lines), len(results), len(kept), avg_conf)
+        return "\n".join(lines), avg_conf
 
 
 # ── 同一帧去重 ──────────────────────────────────────────────
