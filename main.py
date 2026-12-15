@@ -95,7 +95,14 @@ class SubtitleStabilizer:
     而识别出错；但同一句字幕静止不动，正确文本在连续多帧里出现次数最多，
     随机错误每帧都不同。攒到共识（或帧数用尽）才一次性锁死输出，
     锁死后直到下一句出现前都不再变化——既"识别正确一次"，又"保持不变"。
+
+    滞回（hysteresis）：一旦某句锁死，后续 OCR 必须连续出现 ≥2 次
+    不同的新句子才能真正解锁，避免"下一句刚锁好，下下一帧又被上一句
+    的残留读回、瞬间解锁"的跳变现象。
     """
+
+    # 解锁门槛：已锁定时，下一句至少需要多少票才能真正替换掉旧句
+    _UNSET_BAR = 2
 
     def __init__(self, min_agreement: int | None = None,
                  max_frames: int | None = None):
@@ -131,7 +138,10 @@ class SubtitleStabilizer:
             self._votes.items(),
             key=lambda kv: (kv[1][1], kv[1][2] / kv[1][1]))
 
-        if cnt >= self.min_agreement or self._frames >= self.max_frames:
+        # 滞回：已锁定时需要更高门槛才能换句，防止 OCR 偶尔读回上一句
+        # 导致"跳变到上句再跳回来"。max_frames 兜底始终有效。
+        bar = self._UNSET_BAR if self._locked_norm else self.min_agreement
+        if cnt >= bar or self._frames >= self.max_frames:
             return self._settle()
         return None
 
