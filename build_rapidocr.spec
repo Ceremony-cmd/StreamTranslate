@@ -1,59 +1,63 @@
 # PyInstaller spec — rapidocr-onnxruntime 版（无 torch，体积小）
 # 打包产物：C:\Users\17039\Documents\Trae-CN\release\stream-translator-rapidocr\
 #
-# 切引擎（打包前必须）：
-#   把 ocr_engine_rapid.py 复制/覆盖到 ocr_engine.py
-#   （所有引用都是 from ocr_engine import OcrEngine，其他文件零改动）
-#
-# 构建命令：
+# 构建：
 #   python -m PyInstaller build_rapidocr.spec --noconfirm --clean ^
 #     --distpath C:\Users\17039\Documents\Trae-CN\release ^
 #     --workpath C:\Users\17039\Documents\Trae-CN\release\_build_rapidocr
 
 import os
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files
 
-# ── 定位 rapidocr-onnxruntime 包（带 onnx/yaml 资源）──────────
-import rapidocr_onnxruntime as _ro
-_ro_path = os.path.dirname(_ro.__file__)
-print(f"[spec] rapidocr-onnxruntime 路径: {_ro_path}")
+# ── Patch：让 PyInstaller isolated 子进程跳过 onnxruntime ─────
+# isolated subprocess import onnxruntime 会 Access Violation（0xC0000005）
+import PyInstaller.building.build_main as _bm
+_orig_find = _bm.find_binary_dependencies
+def _patched_find(binaries, import_packages, symlink_suppression_patterns):
+    safe_pkgs = [p for p in import_packages if 'onnxruntime' not in p.lower()]
+    print(f"[spec] isolated patch: {len(import_packages)} → {len(safe_pkgs)} pkgs")
+    return _orig_find(binaries, safe_pkgs, symlink_suppression_patterns)
+_bm.find_binary_dependencies = _patched_find
 
-# ── 收集依赖 ────────────────────────────────────────────────────
+# ── 主进程先加载 onnxruntime（确保主进程自己不崩）─────────────────
+print("[spec] pre-importing onnxruntime...")
+import onnxruntime  # noqa
+import rapidocr_onnxruntime as _ro  # noqa
+print(f"[spec] onnxruntime={onnxruntime.__version__}  rapidocr={os.path.dirname(_ro.__file__)}")
+
+# ── 收 rapidocr 的 onnx/yaml 数据文件 ──────────────────────────
+_ro_data = collect_data_files('rapidocr_onnxruntime', include_py_files=False)
+print(f"[spec] rapidocr 数据: {len(_ro_data)} 项")
+
+# ── hiddenimports ───────────────────────────────────────────────
 hiddenimports = [
     'PyQt5.QtCore', 'PyQt5.QtWidgets', 'PyQt5.QtGui', 'PyQt5.QtPrintSupport',
-    'rapidocr_onnxruntime',
+    'rapidocr_onnxruntime', 'onnxruntime',
     'cv2', 'numpy', 'mss',
-    'onnxruntime',
-    'requests',
-    'PIL', 'pyyaml', 'shapely', 'pyclipper',
-]
-hiddenimports += collect_submodules('PyQt5')
-
-# ── 资源/数据文件 ─────────────────────────────────────────────
-datas = [
-    # rapidocr 的 onnx 权重 + yaml 配置（PyInstaller 扫不到二进制）
-    # 整个包目录拷进去，保留子结构
-    (_ro_path, 'rapidocr_onnxruntime'),
-    # 图标
-    ('resources/app_icon.png', 'resources'),
-    ('resources/app.ico', 'resources'),
+    'requests', 'PIL', 'yaml', 'shapely', 'pyclipper',
 ]
 
-# ── 显式排除（减小体积，特别是排除 torch/easyocr）───────────────
+# ── datas ──────────────────────────────────────────────────────
+datas = list(_ro_data)
+datas.append(('resources/app_icon.png', 'resources'))
+datas.append(('resources/app.ico', 'resources'))
+
+# ── excludes ──────────────────────────────────────────────────
 excludes = [
-    # PyQt 无关模块
     'PyQt5.QtWebEngineCore', 'PyQt5.QtWebEngineWidgets',
     'PyQt5.QtQuick', 'PyQt5.QtQml', 'PyQt5.QtMultimedia',
     'PyQt5.QtOpenGL', 'PyQt5.QtSql', 'PyQt5.QtTest',
-    # 科学计算全家桶
-    'matplotlib', 'scipy', 'sklearn', 'scikit-image',
-    'pandas', 'jupyter', 'notebook', 'sphinx',
-    # OCR 重型依赖（关键！）
+    'PyQt5.QtBluetooth', 'PyQt5.QtDBus', 'PyQt5.QtDesigner',
+    'PyQt5.QtHelp', 'PyQt5.QtLocation',
     'easyocr', 'torch', 'torchvision', 'torchaudio', 'torchtext',
     'stanza',
-    # 其他
+    'matplotlib', 'scipy', 'sklearn', 'scikit-image',
+    'pandas', 'pygame', 'pyo',
+    'tensorflow', 'keras', 'IPython', 'notebook', 'jupyter',
+    'sphinx', 'lark', 'rich', 'pygments', 'jedi', 'parso',
+    'zmq', 'bcrypt', 'nacl',
     'tkinter', 'unittest', 'test', 'tests', 'doctest',
-    'ninja', 'python_bidi',
+    'ninja', 'python_bidi', 'chardet',
 ]
 
 a = Analysis(
