@@ -116,17 +116,36 @@ class SubtitleStabilizer:
         self._frames += 1
 
         # 票数优先，票数相同取平均置信度更高者（更可信）
-        best_norm, (best_raw, cnt, conf_sum) = max(
+        _best_norm, (_best_raw, cnt, _conf_sum) = max(
             self._votes.items(),
             key=lambda kv: (kv[1][1], kv[1][2] / kv[1][1]))
 
         if cnt >= self.min_agreement or self._frames >= self.max_frames:
-            self._locked_norm = best_norm
-            self._locked_raw = best_raw
-            self._votes.clear()
-            self._frames = 0
-            return best_raw
+            return self._settle()
         return None
+
+    def force(self) -> str | None:
+        """画面静止（帧差分跳过后续帧）时，把已攒的票强制结算。
+
+        否则静态画面下帧差分从第 2 帧起全跳过 OCR，投票永远凑不满，
+        第一帧已识别到的正确字幕会卡住不显示。
+        """
+        if self._locked_norm:
+            return None   # 已锁定，无需重复输出
+        return self._settle()
+
+    def _settle(self) -> str | None:
+        """把当前票数最多（票数相同取置信度更高）的那条锁死并返回。"""
+        if not self._votes:
+            return None
+        best_norm, (best_raw, _cnt, _conf_sum) = max(
+            self._votes.items(),
+            key=lambda kv: (kv[1][1], kv[1][2] / kv[1][1]))
+        self._locked_norm = best_norm
+        self._locked_raw = best_raw
+        self._votes.clear()
+        self._frames = 0
+        return best_raw
 
 
 # ─────────────────────────────────────────────────────────────
@@ -465,6 +484,9 @@ class MainWindow(QWidget):
 
         # 帧差分检测
         if not self._frame_diff_changed(arr):
+            # 画面静止 → 字幕也没变。此时帧差分把后续帧都跳过了，
+            # 投票器永远凑不满票，必须把已攒的票强制结算，否则框选后无反应。
+            self._flush_pending_vote()
             return   # 背景/字幕都没变，直接省掉这次 OCR
 
         self._run_ocr(arr)
@@ -528,11 +550,22 @@ class MainWindow(QWidget):
         # 跨帧共识投票：同一句攒够共识才输出；未锁定时保持上一句显示不变
         confirmed = self._stabilizer.feed(text, cur_norm, conf)
         if confirmed is not None:
-            self.ocr_edit.setPlainText(confirmed)
-            self._last_ocr_text = confirmed
-            self._pending_translate = confirmed
+            self._commit_confirmed(confirmed)
 
         # 每帧都尝试触发翻译（上一句还在译则等待下一帧，避免丢句）
+        self._try_translate()
+
+    def _commit_confirmed(self, confirmed: str):
+        """把投票器锁定的文本落到界面，并排队翻译。"""
+        self.ocr_edit.setPlainText(confirmed)
+        self._last_ocr_text = confirmed
+        self._pending_translate = confirmed
+
+    def _flush_pending_vote(self):
+        """帧差分判定画面静止时调用：把投票器已攒的票强制结算并显示。"""
+        confirmed = self._stabilizer.force()
+        if confirmed:
+            self._commit_confirmed(confirmed)
         self._try_translate()
 
     def _try_translate(self):
