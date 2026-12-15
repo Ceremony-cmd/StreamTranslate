@@ -287,7 +287,7 @@ class MainWindow(QWidget):
         self.btn_monitor.toggled.connect(self.on_monitor_toggled)
 
         self.chk_chat = QCheckBox("对话框")
-        self.chk_chat.setChecked(True)
+        self.chk_chat.setChecked(False)   # 默认隐藏对话面板, 专注翻译时界面更清爽
         self.chk_chat.setToolTip("显示/隐藏下方对话面板")
         self.chk_chat.toggled.connect(self._on_chat_toggled)
 
@@ -366,6 +366,12 @@ class MainWindow(QWidget):
         self.btn_drag.move(self.width() - 30, 4)
         self.btn_drag.setStyleSheet("QPushButton{border:none;color:#888;}")
         self.btn_drag.setCursor(Qt.SizeAllCursor)
+
+        # 应用对话框勾选初始状态
+        # setChecked 在 connect 之前, 信号漏发了; 另外此时 Qt 还没把 resize(520,720)
+        # 真正应用到布局, self.height() 是默认的 100px —— 必须延迟到主事件循环跑完
+        # 当前事件后才能拿到正确的窗口 / widget 高度.
+        QTimer.singleShot(0, lambda: self._on_chat_toggled(self.chk_chat.isChecked()))
 
     # ──────────────────────────────────────────────────────
     # 拖动（悬浮窗模式下允许拖动整窗）
