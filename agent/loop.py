@@ -49,6 +49,22 @@ class AgentLoopError(Exception):
     """Agent 主循环里的可预期错误（LLM 不通、JSON 解析失败等）。"""
 
 
+def _parse_arguments(raw) -> dict:
+    """兼容 LLM 返回的 arguments 可能是 dict / JSON 字符串 / 空。"""
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
 class Agent:
     """ReAct Agent —— 输入一句话，多步工具调用后返回最终回答。
 
@@ -209,10 +225,7 @@ class Agent:
             if func is None:
                 continue
             name = func.get("name", "")
-            try:
-                args = json.loads(func.get("arguments", "{}"))
-            except json.JSONDecodeError:
-                args = {}
+            args = _parse_arguments(func.get("arguments", "{}"))
             tool_calls.append(_ToolCall(name=name, args=args))
 
         return _AssistantReply(content=content,
@@ -243,11 +256,11 @@ class Agent:
             calls_text = ""
             for tc in m["tool_calls"]:
                 fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                args_obj = _parse_arguments(fn.get("arguments"))
                 try:
-                    args_str = json.dumps(
-                        json.loads(fn.get("arguments", "{}")), ensure_ascii=False)
+                    args_str = json.dumps(args_obj, ensure_ascii=False)
                 except Exception:
-                    args_str = fn.get("arguments", "{}")
+                    args_str = str(fn.get("arguments", "{}"))
                 calls_text += f"调用工具 {fn.get('name', '')}: {args_str}\n"
             merged = (content + "\n" + calls_text).strip() if content else calls_text.strip()
             return {"role": "assistant", "content": merged}
@@ -306,11 +319,5 @@ class Agent:
             if func is None:
                 continue
             name = func.get("name", "")
-            try:
-                args = json.loads(func.get("arguments", "{}"))
-            except json.JSONDecodeError:
-                args = {}
+            args = _parse_arguments(func.get("arguments", "{}"))
             tool_calls.append(_ToolCall(name=name, args=args))
-
-        return _AssistantReply(content=content,
-                               tool_calls=tool_calls or None)
