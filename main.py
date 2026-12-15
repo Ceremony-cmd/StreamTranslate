@@ -738,8 +738,26 @@ class MainWindow(QWidget):
     # 悬浮窗
     # ──────────────────────────────────────────────────────
     def _on_chat_toggled(self, on: bool):
-        """隐藏 ChatPanel 时 translate_panel 保持原高度不变。"""
-        self.chat_panel.setVisible(on)
+        """隐藏对话框时窗口整体变矮, 显示时恢复原大小."""
+        if on:
+            self.chat_panel.show()
+            # 恢复 splitter 可拉伸
+            self.translate_panel.setMinimumHeight(0)
+            self.translate_panel.setMaximumHeight(16777215)
+            self.splitter.setSizes([360, 480])
+            # 恢复窗口原高度（之前隐藏时记住的）
+            if getattr(self, "_chat_hide_height", None) and self._chat_hide_height > 0:
+                self.resize(self.width(), self._chat_hide_height)
+        else:
+            # 记住当前窗口总高度, 方便恢复
+            self._chat_hide_height = self.height()
+            h = self.translate_panel.height()
+            self.chat_panel.hide()
+            self.translate_panel.setFixedHeight(h)
+            self.splitter.setSizes([h, 0])
+            # 窗口高度缩到 translate_panel + 按钮栏 + 模型来源面板 + 边距
+            extra = self.height() - self.splitter.height()  # 按钮/面板/边距的总高度
+            self.resize(self.width(), h + extra)
 
     def on_float_toggled(self, on: bool):
         self._float_mode = on
