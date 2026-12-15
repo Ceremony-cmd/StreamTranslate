@@ -36,14 +36,62 @@ _KEEP_TOKEN_PATTERNS = [
 ]
 
 
+# ── 语向判定 + few-shot 示范 ─────────────────────────────────
+# 字幕可能是英译中，也可能是中译英（例如中文字幕的国产剧），
+# 按源文里汉字与拉丁字母的比例判断语向，再选对应示范。
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def _is_chinese_source(text: str) -> bool:
+    """源文以中文为主 → True（译成英文）；否则视为英文（译成中文）。"""
+    cjk = len(_CJK_RE.findall(text))
+    latin = len(_LATIN_RE.findall(text))
+    return cjk > 0 and cjk * 3 >= max(latin, 1)
+
+
+_EN_TO_ZH_EXAMPLES = (
+    "原文：I never asked for your help.\n"
+    "译文：我从没求过你帮忙。\n"
+    "原文：Lena-san, are you really leaving tomorrow?\n"
+    "译文：Lena-san，你明天真的要走吗？\n"
+    "原文：VVhat do you reallywant from me?\n"
+    "译文：你到底想从我这儿得到什么？\n"
+    "原文：Genshin Impact just dropped a new version.\n"
+    "译文：Genshin Impact 刚更新了新版本。\n"
+    "原文：This place... it feels like home.\n"
+    "译文：这地方……像家一样。\n\n"
+)
+
+_ZH_TO_EN_EXAMPLES = (
+    "原文：我从没求过你帮忙。\n"
+    "译文：I never asked for your help.\n"
+    "原文：Lena-san，你明天真的要走吗？\n"
+    "译文：Lena-san, are you really leaving tomorrow?\n"
+    "原文：这地方……像家一样。\n"
+    "译文：This place... it feels like home.\n"
+    "原文：别开玩笑了，这根本不可能！\n"
+    "译文：Don't be ridiculous. That's impossible!\n\n"
+)
+
+
+# 一个「词」超过这个长度基本是 OCR 丢空格粘出来的（如 Youwillnotbeableto），
+# 不是真正的专有名词，直接丢弃，避免后面后处理把它当成保留词塞回译文。
+_MAX_KEEP_WORD_LEN = 14
+
+
 def _extract_keep_tokens(ocr_text: str) -> list[str]:
     """从 OCR 原文里提取所有应该原样保留的词。"""
     tokens: list[str] = []
     for pat in _KEEP_TOKEN_PATTERNS:
         for m in pat.findall(ocr_text):
             m = m.strip(" ,.;!?。，")
-            if len(m) >= 3 and m not in tokens:
-                tokens.append(m)
+            if len(m) < 3 or m in tokens:
+                continue
+            # 粘字保护：含超长「词」的片段是 OCR 粘连产物，不是专有名词
+            if any(len(w) > _MAX_KEEP_WORD_LEN for w in m.split()):
+                continue
+            tokens.append(m)
     return tokens
 
 
@@ -74,13 +122,11 @@ def _fix_preserved_names(ocr_text: str, translated: str) -> str:
         if token in fixed:
             continue
         # 2) 否则，译文里出现任何"音译 + 中文敬称"的模式 → 用原词替换
-        #    贪心找一个中文连续串 + 敬称后缀，或者单独一串汉字（模型直接音译）
+        #    只保留模式 A（音译 + 敬称，如 莱娜酱 / 米仓先生）。
+        #    模式 B（任意 2~4 个汉字）会误伤正常译文，把技术文本的「自动超频」等
+        #    汉字替换成英文术语块，导致中英混杂——已删除。
         pattern = re.compile(
-            # 模式 A：汉字/音节 + 敬称  (莱娜酱 / 友介先生 / 米仓小姐)
             rf"[\u4e00-\u9fa5\u3040-\u30ff]{{1,6}}{_CN_NAME_SUFFIXES}"
-            r"|"
-            # 模式 B：单独 2-4 个汉字（没有敬称但明显是人名音译）
-            r"(?<![A-Za-z0-9\-])[\u4e00-\u9fa5]{2,4}(?![\u4e00-\u9fa5])"
         )
         new_text, count = pattern.subn(f" {token} ", fixed, count=1)
         if count > 0:
@@ -309,16 +355,47 @@ class Translator:
     # ── Ollama 流式 ─────────────────────────────────────────
     @staticmethod
     def _build_prompt(text: str) -> str:
-        # Layered: role + style + OCR fix + name-preserve examples (few-shot)
+        """构造翻译 prompt：角色 + 硬性规则 + 按语向选择的 few-shot 示范。
+
+        prompt 里必须同时给出「人名/作品名原样保留」规则和对应示例，
+        否则 qwen2.5 的内置先验会把 Lena-san 译成「莱娜酱」。
+        """
+        to_chinese = not _is_chinese_source(text)   # 源文是英文 → 译中文，反之亦然
+        if to_chinese:
+            target = "地道的简体中文"
+            len_rule = "中文单行不超过 18 字"
+            examples = _EN_TO_ZH_EXAMPLES
+        else:
+            target = "地道的英文"
+            len_rule = "英文单行不超过 42 个字符"
+            examples = _ZH_TO_EN_EXAMPLES
+
         return (
-            "你是资深影视字幕翻译。请将下面这段英文字幕OCR 识别，可能有错）"
-            "翻译成地道的简体中文。严格遵守：\n"
-            "1) 只输出译文，不要任何解释、注释、括号、引号或前后缀；\n"
-            "2) 字幕口语风格像观众在听角色说话避免书面腔、避免「XX表示」\n"
-            "3) 单行译文 ≤ 18 字；原文多行时译文按原意拆成同样数量的行；\n"
-            "4) 遇到疑似 OCR 错误（如 'begm'→'begin'、'wnt'→'want'、'whch'→'which'"
-            "自行修正后再翻译，不要把错字翻进译文，并且遇到OCR文字识别结果有错误分行错误识别如把字母i识别为符号[，请自行识别并纠正\n"
-            f"\n待译字幕：\n{text}\n\n译文："
+            "你是资深影视字幕译者，精通中英互译。\n"
+            "下面是从屏幕上 OCR 得到的一段字幕，可能有识别错字、错误断行、缺失或错误标点。\n"
+            f"请把它翻译成{target}。\n\n"
+            "【硬性规则】\n"
+            "1. 只输出译文本身：不要解释、不要注释、不要括号补充、不要引号包裹、"
+            "不要「译文：」这类前缀，也不要重复原文。\n"
+            "2. 人名、角色名、作品名、品牌名、机构名、专业术语和缩写一律原样保留，"
+            "不音译、不意译、不省略。例如 Lena-san 就写 Lena-san（不要写成「莱娜酱」），"
+            "Genshin Impact 就写 Genshin Impact。\n"
+            "3. 先按上下文还原 OCR 错字再翻译，绝不把错字照抄进译文。常见错误形态：\n"
+            "   - 形近字母：begm→begin、wnt→want、whch→which、dont→don't；"
+            "W 常被识别成 VV/Vv（VVelcome→Welcome、VVait→Wait）；\n"
+            "   - 字符混淆：字母 i/l 被识别成竖线 |、方括号 [ 或数字 1；0 与 O、rn 与 m 也常混淆；\n"
+            "   - 空格异常：少空格把两个词粘在一起（Iwant→I want、neverasked→never asked），"
+            "或多空格把一个词拆开（to morrow→tomorrow、VVe lcome→Welcome）；\n"
+            "   - 过度纠正同样有害：读得通的原文不要改，宁可保留可疑词，也不要脑补原文没有的内容；"
+            "整句完全无法推断时，按字面意思直译。\n"
+            "4. 行尾被误识别成冒号的句号（如 I see:）按句号理解；原文缺标点时按语义自行断句。\n"
+            "5. 字幕要口语化、自然、简短，像观众直接听到角色在说话；"
+            "避免书面腔，避免「XX 表示」「XX 说道」这类旁白式表达。\n"
+            "6. 行数与原文一致，原文几行译文就几行；" + len_rule + "。\n"
+            "7. 保留原文语气（疑问、感叹、犹豫、语气强弱、脏话强度），不要自行增删标点。\n"
+            "8. 遇到俚语、双关、文化梗时优先保证意思准确，用最简短的目标语言表达，不硬凑字面直译。\n\n"
+            "【示例】\n" + examples +
+            f"\n【待译原文】\n{text}\n\n【译文】"
         )
 
     def _stream_ollama(self, text: str,

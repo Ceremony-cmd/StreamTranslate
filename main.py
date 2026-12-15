@@ -5,6 +5,7 @@ OCR / 翻译都跑在 QThread 里，GUI 不会卡。
 """
 from __future__ import annotations
 
+import re
 import sys
 
 import mss
@@ -23,6 +24,57 @@ from translator import Translator
 from llm_api import ApiClient
 from model_source import ModelSourcePanel
 from utils import log_err
+
+
+# ─────────────────────────────────────────────────────────────
+# 结果层去抖：归一化精确匹配 + 编辑距离阈值
+# ─────────────────────────────────────────────────────────────
+# 帧差分只能过滤"整幅画面没变"的情况；只要背景有动态（视频/动画），
+# OCR 每帧都会跑，同一个句子的结果会在空格数量、标点、个别字符上抖动，
+# 导致界面闪烁并反复触发翻译。这里在拿到 OCR 文本后再做一层判定：
+#   1) 归一化后完全一致 → 同一句，丢弃
+#   2) 编辑距离 ≤ 15% 长度 → 同一句的抖动，丢弃
+#   3) 一方包含另一方（字幕正在逐字出现/折行补全）→ 视为新内容，保留
+_PUNCT_RE = re.compile(r"\s*([,.!?;:，。！？；：、…])\s*")
+_TRIM_CHARS = " ,.!?;:，。！？；：、…\"'"
+
+
+def _normalize_for_compare(text: str) -> str:
+    """去掉空格/大小写/标点差异，只比较"实质文字"。"""
+    t = text.strip().lower()
+    t = _PUNCT_RE.sub(r"\1", t)     # 标点两侧空格抹平
+    t = re.sub(r"\s+", "", t)       # 空格差异（中英混排抖动的主要来源）
+    return t.strip(_TRIM_CHARS)
+
+
+def _levenshtein(a: str, b: str) -> int:
+    """编辑距离，用于判断两段文本是否只差一两个字符。"""
+    if a == b:
+        return 0
+    if not a or not b:
+        return max(len(a), len(b))
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1,
+                           prev[j - 1] + (0 if ca == cb else 1)))
+        prev = cur
+    return prev[-1]
+
+
+def _is_same_sentence(prev_norm: str, cur_norm: str,
+                      dist_ratio: float = 0.15) -> bool:
+    """归一化后的两段文本是否应当视为同一句（只抖动、无实质变化）。"""
+    if not prev_norm or not cur_norm:
+        return False
+    if prev_norm == cur_norm:
+        return True
+    # 包含关系：字幕在逐字出现或折行补全 → 是有新内容，不能当成重复
+    if cur_norm in prev_norm or prev_norm in cur_norm:
+        return False
+    limit = max(1, int(len(prev_norm) * dist_ratio))
+    return _levenshtein(prev_norm, cur_norm) <= limit
 
 
 # ─────────────────────────────────────────────────────────────
@@ -129,7 +181,9 @@ class MainWindow(QWidget):
         self._pending_api_key = ""        # 校验期间暂存的密钥
 
         self._last_ocr_text = ""          # 界面去抖：文本没变就不刷新
+        self._last_ocr_norm = ""          # 结果层去抖：归一化后的上一句（判重基准）
         self._last_translated = ""        # 最近一次送去翻译的原文，避免重复调 LLM
+        self._last_translated_norm = ""   # 上面那句的归一化形式（判重用）
         self._last_frame_hash: bytes | None = None   # 帧差分：背景没变就跳过 OCR
 
         self._dpi_ratio = get_dpi_ratio()
@@ -174,16 +228,25 @@ class MainWindow(QWidget):
         self.source_panel.back_requested.connect(self._on_back_requested)
 
         # OCR 原文（只读，因为结果来自实时识别）
+        # 不设 maximumHeight：高度交给下面嵌套的 QSplitter，用户可拖动调整
         self.ocr_edit = QTextEdit()
         self.ocr_edit.setReadOnly(True)
         self.ocr_edit.setPlaceholderText("【原文】框选一个区域后会自动识别")
         self.ocr_edit.setStyleSheet("background:#f5f5f5;")
-        self.ocr_edit.setMaximumHeight(120)
 
         # 翻译结果
         self.trans_edit = QTextEdit()
         self.trans_edit.setReadOnly(True)
         self.trans_edit.setPlaceholderText("【译文】Ollama 流式翻译结果会边生成边显示")
+
+        # 原文 / 译文之间可拖动分隔：与下面 翻译区 / 对话区 的分隔条行为一致
+        self.text_splitter = QSplitter(Qt.Vertical)
+        self.text_splitter.addWidget(self.ocr_edit)
+        self.text_splitter.addWidget(self.trans_edit)
+        self.text_splitter.setChildrenCollapsible(False)
+        self.text_splitter.setStretchFactor(0, 1)
+        self.text_splitter.setStretchFactor(1, 2)
+        self.text_splitter.setSizes([110, 250])
 
         # ── 上：字幕翻译区 ──
         self.translate_panel = QWidget(self)
@@ -192,8 +255,7 @@ class MainWindow(QWidget):
         tp.setSpacing(8)
         tp.addLayout(top)
         tp.addWidget(self.source_panel, stretch=0)
-        tp.addWidget(self.ocr_edit, stretch=0)
-        tp.addWidget(self.trans_edit, stretch=1)
+        tp.addWidget(self.text_splitter, stretch=1)
 
         # ── 下：对话区 ──
         from chat_panel import ChatPanel
@@ -277,7 +339,9 @@ class MainWindow(QWidget):
             self.ocr_edit.clear()
             self.trans_edit.clear()
             self._last_ocr_text = ""
+            self._last_ocr_norm = ""
             self._last_translated = ""
+            self._last_translated_norm = ""
             self._last_frame_hash = None
             return
 
@@ -288,7 +352,9 @@ class MainWindow(QWidget):
         self.ocr_edit.clear()
         self.trans_edit.clear()
         self._last_ocr_text = ""
+        self._last_ocr_norm = ""
         self._last_translated = ""
+        self._last_translated_norm = ""
         self._last_frame_hash = None
 
     def _hide_for_selector(self):
@@ -304,7 +370,9 @@ class MainWindow(QWidget):
         self._selector = None
         self._region = region
         self._last_ocr_text = ""
+        self._last_ocr_norm = ""
         self._last_translated = ""
+        self._last_translated_norm = ""
         self._last_frame_hash = None
         self.ocr_edit.clear()
         self.trans_edit.clear()
@@ -391,20 +459,28 @@ class MainWindow(QWidget):
 
     def _on_ocr_done(self, text: str):
         text = (text or "").strip()
-        # 文本没变就不刷新界面，避免每帧闪一下
-        if text != self._last_ocr_text:
+        if not text or text == "(无文字)":
+            # 空帧不清屏：单帧漏检不应把上一句擦掉，否则界面会闪
+            return
+
+        cur_norm = _normalize_for_compare(text)
+
+        # 结果层去抖：归一化后相同 / 只差一两个字符 → 同一句的抖动，不刷新界面
+        if text != self._last_ocr_text and not _is_same_sentence(
+                self._last_ocr_norm, cur_norm):
             self.ocr_edit.setPlainText(text)
             self._last_ocr_text = text
+        self._last_ocr_norm = cur_norm
 
-        if not text or text == "(无文字)":
+        # 同一句字幕只翻译一次（同样按归一化 + 编辑距离判定）
+        if _is_same_sentence(self._last_translated_norm, cur_norm):
             return
-        # 同一句字幕只翻译一次
-        if text == self._last_translated:
-            return
+        # 上一轮还没译完就跳过，下一帧会再判定一次（此时它还不会被误判成重复）
         if self._translate_worker and self._translate_worker.isRunning():
             return
 
         self._last_translated = text
+        self._last_translated_norm = cur_norm
         self._run_translate(text)
 
     def _on_ocr_failed(self, m: str):
@@ -479,6 +555,7 @@ class MainWindow(QWidget):
 
     def _on_translate_failed(self, m: str):
         self._last_translated = ""    # 失败就允许下一帧重试
+        self._last_translated_norm = ""
         self.trans_edit.setPlainText(f"(翻译错误: {m})")
 
     # ──────────────────────────────────────────────────────
@@ -493,6 +570,8 @@ class MainWindow(QWidget):
                 return
             self.btn_stop.setEnabled(True)
             self._last_frame_hash = None   # 启动时重置基线，第一帧永远跑
+            self._last_ocr_norm = ""       # 重置判重基准，重启后同一句也要能再显示
+            self._last_translated_norm = ""
             self._monitor_timer.start()
             self.tick_monitor()
         else:
