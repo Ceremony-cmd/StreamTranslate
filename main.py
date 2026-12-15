@@ -688,12 +688,16 @@ class MainWindow(QWidget):
     def _on_translate_done(self, t: str):
         if t and self.trans_edit.toPlainText() != t:
             self.trans_edit.setPlainText(t)
+        # Worker 完成立刻消费下一句，不等 OCR 下一帧触发
+        self._try_translate()
 
     def _on_translate_failed(self, m: str):
         self._last_translated = ""    # 失败就允许下一帧重试
         self._last_translated_norm = ""
         self._pending_translate = ""  # 翻译失败不锁死，下一条还能正常触发
         self.trans_edit.setPlainText(f"(翻译错误: {m})")
+        # 失败后也立刻检查有没有排队的新字幕
+        self._try_translate()
 
     # ──────────────────────────────────────────────────────
     # 实时监控
