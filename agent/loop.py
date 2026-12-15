@@ -1,0 +1,304 @@
+"""Agent 主循环 —— ReAct 风格的多步工具调用。
+
+架构：
+    Agent.run(user_input)
+        → 调 LLM（带 tools schema）
+        → 如果 LLM 返回 tool_calls → 逐个执行 → 把结果塞回 messages → 继续循环
+        → 如果 LLM 返回纯文本 → 结束，返回文本
+        → 超过 max_steps 强制结束，返回提示
+
+    LLM 调用走 translator 对象（复用 Ollama / API 双后端）。
+    不依赖 PyQt，可直接在普通线程 / QThread 里跑。
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import requests
+
+
+SYSTEM_PROMPT = (
+    "你是一个能调用工具完成任务的 AI Agent。\n"
+    "规则：\n"
+    "1) 需要执行操作（跑命令、读文件、OCR 等）就调用 tool_calls，不要假装已经执行了。\n"
+    "2) 不需要工具时，直接用文字回答用户。\n"
+    "3) 一次可以并行调用多个工具。\n"
+    "4) 读取文件时先 list_dir 再 read_file，不要猜文件路径。\n"
+    "5) run_command 执行 PowerShell 命令。多条命令用 ; 连接。\n"
+    "6) 工具结果要仔细看，错了就换方案重试。\n"
+)
+
+
+@dataclass
+class _ToolCall:
+    """LLM 返回的单次工具调用。"""
+    name: str
+    args: dict
+
+
+@dataclass
+class _AssistantReply:
+    """LLM 的一次完整响应。"""
+    content: str
+    tool_calls: list[_ToolCall] | None = None
+
+
+class AgentLoopError(Exception):
+    """Agent 主循环里的可预期错误（LLM 不通、JSON 解析失败等）。"""
+
+
+class Agent:
+    """ReAct Agent —— 输入一句话，多步工具调用后返回最终回答。
+
+    用法：
+        from agent import Agent, default_tools
+        from translator import Translator
+        t = Translator()
+        t.use_ollama()
+        a = Agent(translator=t, tools=default_tools())
+        reply = a.run("列出项目里所有 .py 文件")
+    """
+
+    def __init__(self, translator, tools,
+                 system_prompt: str = SYSTEM_PROMPT,
+                 max_steps: int = 15):
+        """
+        Args:
+            translator: translator.Translator 实例（用于调 LLM）
+            tools: ToolRegistry 实例
+            system_prompt: 系统提示词（可覆盖默认）
+            max_steps: 主循环最多迭代多少次防止死循环
+        """
+        self.translator = translator
+        self.tools = tools
+        self.system_prompt = system_prompt
+        self.max_steps = max_steps
+
+    # ── 主入口 ────────────────────────────────────────────────
+
+    def run(self, user_input: str,
+            on_step: Callable[[str], None] | None = None,
+            on_tool: Callable[[str, dict, str], None] | None = None
+            ) -> str:
+        """跑一轮 Agent 循环。
+
+        Args:
+            user_input: 用户输入的一句话
+            on_step: 每步 LLM 思考完成时回调（用于 UI 显示）
+            on_tool: 每次工具执行完回调 (tool_name, args, result)
+        Returns:
+            最终回答文本（LLM 最后一轮的纯文本回复）
+        Raises:
+            AgentLoopError: LLM 不通 / JSON 解析失败等
+        """
+        messages: list[dict] = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": user_input},
+        ]
+
+        for step in range(1, self.max_steps + 1):
+            reply = self._call_llm(messages, self.tools.schemas())
+            if on_step:
+                on_step(f"[step {step}] assistant: {reply.content or '(tool_calls)'}")
+
+            # 没有 tool_calls → LLM 给出最终回答了
+            if not reply.tool_calls:
+                return reply.content or "(LLM 没返回内容)"
+
+            # 有 tool_calls → 执行工具 + 把结果塞回 messages
+            messages.append(self._assistant_message_with_tools(reply))
+
+            for tc in reply.tool_calls:
+                result = self.tools.execute(tc.name, tc.args)
+                if on_tool:
+                    on_tool(tc.name, tc.args, result)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": f"step{step}_{tc.name}",
+                    "content": result,
+                })
+
+        # 超过 max_steps
+        messages.append({
+            "role": "user",
+            "content": "你已经连续多次调用工具仍未完成任务。请基于已有结果直接给出最终回答，不要再调用工具。",
+        })
+        try:
+            final = self._call_llm(messages, [])
+            return final.content or "(已到最大步数)"
+        except AgentLoopError:
+            return "(已到最大步数，且 LLM 不通)"
+
+    # ── 内部：调 LLM + 解析 tool_calls ─────────────────────────
+
+    def _assistant_message_with_tools(self, reply: _AssistantReply) -> dict:
+        """把 AssistantReply 转成 OpenAI 兼容的 assistant message。"""
+        tool_call_items = []
+        for i, tc in enumerate(reply.tool_calls or []):
+            tool_call_items.append({
+                "id": f"tc_{i}",
+                "type": "function",
+                "function": {
+                    "name": tc.name,
+                    "arguments": json.dumps(tc.args, ensure_ascii=False),
+                },
+            })
+        msg: dict = {
+            "role": "assistant",
+            "content": reply.content or "",
+        }
+        if tool_call_items:
+            msg["tool_calls"] = tool_call_items
+        return msg
+
+    def _call_llm(self, messages: list[dict],
+                  tools_schemas: list[dict]) -> _AssistantReply:
+        """发一次非流式请求，解析完整响应（content + tool_calls）。
+
+        根据 self.translator.mode 自动选 Ollama 直连或 API 后端。
+        """
+        t = self.translator
+        if t.mode == "api" and t.api_backend is not None:
+            return self._call_api(messages, tools_schemas)
+        return self._call_ollama(messages, tools_schemas)
+
+    # ── Ollama 直连 ───────────────────────────────────────────
+
+    def _call_ollama(self, messages: list[dict],
+                     tools_schemas: list[dict]) -> _AssistantReply:
+        import config as _cfg
+        # Ollama 的 role="tool" 格式和 OpenAI 不完全兼容（旧版本不认 tool_call_id）
+        # 这里做一次降级：把 tool 消息转成 user 消息，内容前加 [tool_result: xxx]
+        normalized = [self._ollama_normalize_message(m) for m in messages]
+
+        payload = {
+            "model": _cfg.OLLAMA_MODEL,
+            "messages": normalized,
+            "stream": False,
+            "options": {"temperature": 0.7, "num_ctx": 8192},
+        }
+        if tools_schemas:
+            # Ollama 用的是简化版 tools 格式（无 type/function 包装层）
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": s["function"],
+                }
+                for s in tools_schemas
+            ]
+
+        try:
+            r = requests.post(
+                f"{_cfg.OLLAMA_HOST}/api/chat",
+                json=payload, timeout=120,
+            )
+            r.raise_for_status()
+            data = r.json()
+        except requests.RequestException as e:
+            raise AgentLoopError(f"Ollama 请求失败: {e}") from e
+
+        msg = data.get("message") or {}
+        content = msg.get("content") or ""
+        raw_calls = msg.get("tool_calls") or []
+
+        tool_calls = []
+        for tc in raw_calls:
+            func = tc.get("function") if isinstance(tc, dict) else None
+            if func is None:
+                continue
+            name = func.get("name", "")
+            try:
+                args = json.loads(func.get("arguments", "{}"))
+            except json.JSONDecodeError:
+                args = {}
+            tool_calls.append(_ToolCall(name=name, args=args))
+
+        return _AssistantReply(content=content,
+                               tool_calls=tool_calls or None)
+
+    @staticmethod
+    def _ollama_normalize_message(m: dict) -> dict:
+        """把 OpenAI 风格 message 降级成 Ollama 能理解的。
+
+        Ollama 旧版本不认 role="tool" 和 assistant.tool_calls 结构。
+        这里把 tool → user，内容前加 [tool_result: 工具名] 前缀。
+        assistant 的 tool_calls 也展开成 content。
+        """
+        role = m.get("role", "user")
+        content = m.get("content", "")
+
+        if role == "tool":
+            tc_id = m.get("tool_call_id", "tool")
+            tool_name = tc_id.split("_")[0] if "_" in tc_id else "tool"
+            return {
+                "role": "user",
+                "content": f"[tool_result: {tool_name}]\n{content}",
+            }
+
+        if role == "assistant" and m.get("tool_calls"):
+            # 把 tool_calls 拼成可读文本放 content 里，Ollama 旧版本会忽略结构化字段
+            calls_text = ""
+            for tc in m["tool_calls"]:
+                fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                calls_text += f"调用工具 {fn.get('name','')}: {fn.get('arguments','')}\n"
+            return {
+                "role": "assistant",
+                "content": (content + "\n" + calls_text).strip() if content else calls_text.strip(),
+            }
+
+        return {"role": role, "content": content}
+
+    # ── OpenAI 兼容 API 后端 ──────────────────────────────────
+
+    def _call_api(self, messages: list[dict],
+                  tools_schemas: list[dict]) -> _AssistantReply:
+        api = self.translator.api_backend
+        assert api is not None
+
+        payload = {
+            "model": api.model,
+            "messages": list(messages),
+            "stream": False,
+            "temperature": 0.7,
+        }
+        if tools_schemas:
+            payload["tools"] = tools_schemas
+
+        try:
+            r = requests.post(
+                f"{api.base_url}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload, timeout=120,
+            )
+            r.raise_for_status()
+            data = r.json()
+        except requests.RequestException as e:
+            raise AgentLoopError(f"API 请求失败: {e}") from e
+
+        choices = data.get("choices") or []
+        if not choices:
+            raise AgentLoopError(f"API 响应无 choices: {json.dumps(data)[:200]}")
+
+        msg = choices[0].get("message") or {}
+        content = msg.get("content") or ""
+        raw_calls = msg.get("tool_calls") or []
+
+        tool_calls = []
+        for tc in raw_calls:
+            func = tc.get("function") if isinstance(tc, dict) else None
+            if func is None:
+                continue
+            name = func.get("name", "")
+            try:
+                args = json.loads(func.get("arguments", "{}"))
+            except json.JSONDecodeError:
+                args = {}
+            tool_calls.append(_ToolCall(name=name, args=args))
+
+        return _AssistantReply(content=content,
+                               tool_calls=tool_calls or None)
