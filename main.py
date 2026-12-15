@@ -286,6 +286,11 @@ class MainWindow(QWidget):
         self.btn_monitor.setEnabled(False)
         self.btn_monitor.toggled.connect(self.on_monitor_toggled)
 
+        self.chk_chat = QCheckBox("对话框")
+        self.chk_chat.setChecked(True)
+        self.chk_chat.setToolTip("显示/隐藏下方对话面板")
+        self.chk_chat.toggled.connect(self._on_chat_toggled)
+
         self.chk_float = QCheckBox("悬浮窗")
         self.chk_float.toggled.connect(self.on_float_toggled)
 
@@ -293,6 +298,7 @@ class MainWindow(QWidget):
         top.addWidget(self.btn_select)
         top.addWidget(self.btn_stop)
         top.addWidget(self.btn_monitor)
+        top.addWidget(self.chk_chat)
         top.addStretch(1)
         top.addWidget(self.chk_float)
 
@@ -731,6 +737,16 @@ class MainWindow(QWidget):
     # ──────────────────────────────────────────────────────
     # 悬浮窗
     # ──────────────────────────────────────────────────────
+    def _on_chat_toggled(self, on: bool):
+        """勾选框控制对话面板显隐，同时重置 splitter 布局。"""
+        self.chat_panel.setVisible(on)
+        if on:
+            # 显示后恢复对话面板大小
+            self.splitter.setSizes([360, 480])
+        else:
+            # 隐藏后翻译区拉满
+            self.splitter.setSizes([self.height(), 0])
+
     def on_float_toggled(self, on: bool):
         self._float_mode = on
         if on:
