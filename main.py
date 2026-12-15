@@ -288,23 +288,22 @@ class MainWindow(QWidget):
 
     # ──────────────────────────────────────────────────────
     def _build_ui(self):
-        # 顶部按钮行（顺序：框选 → 停止 → 实时监控 → 状态）
+        # 顶部按钮行（顺序：框选/实时监控 → 停止 → 状态）
+        # 合并"框选"和"实时监控"成一个 Checkable 按钮：
+        #   - 未选中 → 文字"框选" → 点击进框选模式
+        #   - 选中   → 文字"实时监控" → 框选完自动置为选中；再点一下关掉监控
         self.btn_select = QPushButton("框选")
+        self.btn_select.setCheckable(True)
         self.btn_select.setFixedHeight(28)
-        self.btn_select.setToolTip("进入框选模式")
-        self.btn_select.clicked.connect(self.on_start_select)
+        self.btn_select.setToolTip("进入框选模式；框选完自动进入实时监控")
+        self.btn_select.clicked.connect(self.on_select_clicked)
+        self.btn_select.toggled.connect(self._on_select_toggled)
 
         self.btn_stop = QPushButton("停止")
         self.btn_stop.setFixedHeight(28)
         self.btn_stop.setEnabled(False)
         self.btn_stop.setToolTip("停止监控 / 取消框选 / 清空区域（一键三用）")
         self.btn_stop.clicked.connect(self.on_stop)
-
-        self.btn_monitor = QPushButton("实时监控")
-        self.btn_monitor.setFixedHeight(28)
-        self.btn_monitor.setCheckable(True)
-        self.btn_monitor.setEnabled(False)
-        self.btn_monitor.toggled.connect(self.on_monitor_toggled)
 
         self.chk_chat = QCheckBox("对话框")
         self.chk_chat.setChecked(False)   # 默认隐藏对话面板, 专注翻译时界面更清爽
@@ -317,7 +316,6 @@ class MainWindow(QWidget):
         top = QHBoxLayout()
         top.addWidget(self.btn_select)
         top.addWidget(self.btn_stop)
-        top.addWidget(self.btn_monitor)
         top.addWidget(self.chk_chat)
         top.addStretch(1)
         top.addWidget(self.chk_float)
@@ -334,7 +332,6 @@ class MainWindow(QWidget):
         self.ocr_edit = QTextEdit()
         self.ocr_edit.setReadOnly(True)
         self.ocr_edit.setPlaceholderText("框选一个区域后会自动识别")
-        self.ocr_edit.setStyleSheet("background:#f5f5f5;")
 
         # 翻译结果
         self.trans_edit = QTextEdit()
@@ -415,13 +412,27 @@ class MainWindow(QWidget):
         self.btn_drag.move(self.width() - 30, 4)
 
     # ──────────────────────────────────────────────────────
+    def on_select_clicked(self):
+        """合并后的单按钮点击：未选中→进框选；选中→关监控。"""
+        if self.btn_select.isChecked():
+            # 框选完的自动置位，不要进这里（toggled 会处理）
+            return
+        # 用户主动点了一下：启动框选流程
+        self.btn_select.setText("框选")
+        self.btn_select.setChecked(False)
+        self._start_select_mode()
+
     def on_start_select(self):
+        """兼容旧调用：框选入口。"""
+        self._start_select_mode()
+
+    def _start_select_mode(self):
         """框选一个区域，选完自动进入实时监控模式。"""
         # 先停掉旧监控（如果在跑），让状态机从空闲重新开始
         if self._monitor_timer.isActive():
-            self.btn_monitor.blockSignals(True)
-            self.btn_monitor.setChecked(False)
-            self.btn_monitor.blockSignals(False)
+            self.btn_select.blockSignals(True)
+            self.btn_select.setChecked(False)
+            self.btn_select.blockSignals(False)
             self._monitor_timer.stop()
         self._last_frame_hash = None   # 换区域必须重置帧差分基线
         self._diff_skip_count = 0
@@ -437,14 +448,43 @@ class MainWindow(QWidget):
         self._selector.cancelled.connect(self._on_select_cancelled)
         self._selector.show()
 
+    def _on_select_toggled(self, checked: bool):
+        """btn_select 的 toggled 信号——框选完自动置位会走这里；
+        用户手动点按钮关闭监控也会走这里。"""
+        if checked:
+            # 只在框选完自动置位时进来（由 _on_region 触发）
+            if self._region is None or self._monitor_timer.isActive():
+                # 没有 region 或已经在跑 → 不应该置位，回滚
+                self.btn_select.blockSignals(True)
+                self.btn_select.setChecked(False)
+                self.btn_select.blockSignals(False)
+                self.btn_select.setText("框选")
+                return
+            self.btn_select.setText("实时监控")
+            self.btn_stop.setEnabled(True)
+            self._last_frame_hash = None   # 启动时重置基线，第一帧永远跑
+            self._diff_skip_count = 0
+            self._pending_arr = None
+            self._last_ocr_norm = ""       # 重置判重基准，重启后同一句也要能再显示
+            self._last_translated_norm = ""
+            self._stabilizer.reset()
+            self._pending_translate = ""
+            self._monitor_timer.start()
+            self.tick_monitor()
+        else:
+            # 用户点了已选中的按钮 → 关掉监控
+            self._monitor_timer.stop()
+            self.btn_select.setText("框选")
+            self.btn_stop.setEnabled(False)
+
     def on_stop(self):
         """一键三用：监控中=停止；空闲=清空区域。"""
         if self._monitor_timer.isActive():
-            self.btn_monitor.blockSignals(True)
-            self.btn_monitor.setChecked(False)
-            self.btn_monitor.blockSignals(False)
+            self.btn_select.blockSignals(True)
+            self.btn_select.setChecked(False)
+            self.btn_select.blockSignals(False)
+            self.btn_select.setText("框选")
             self._monitor_timer.stop()
-            self.btn_monitor.setEnabled(True)  # 允许再手动开
             self.btn_stop.setEnabled(False)
             self.ocr_edit.clear()
             self.trans_edit.clear()
@@ -461,7 +501,10 @@ class MainWindow(QWidget):
 
         # 空闲状态：清空区域，回到刚启动
         self._region = None
-        self.btn_monitor.setEnabled(False)
+        self.btn_select.blockSignals(True)
+        self.btn_select.setChecked(False)
+        self.btn_select.blockSignals(False)
+        self.btn_select.setText("框选")
         self.btn_stop.setEnabled(False)
         self.ocr_edit.clear()
         self.trans_edit.clear()
@@ -497,9 +540,12 @@ class MainWindow(QWidget):
         self.btn_stop.setEnabled(True)
         self.show()
 
-        # 框选完自动进入实时监控
-        self.btn_monitor.setEnabled(True)
-        self.btn_monitor.setChecked(True)
+        # 框选完自动进入实时监控——通过 toggled 信号触发 _on_select_toggled
+        self.btn_select.blockSignals(True)
+        self.btn_select.setChecked(True)
+        self.btn_select.blockSignals(False)
+        self.btn_select.setText("实时监控")
+        self._on_select_toggled(True)  # 手动触发一次真正的监控启动逻辑
 
     # ──────────────────────────────────────────────────────
     def _capture_and_run(self):
@@ -732,30 +778,8 @@ class MainWindow(QWidget):
         self._try_translate()
 
     # ──────────────────────────────────────────────────────
-    # 实时监控
+    # 实时监控（已合并进 _on_select_toggled）
     # ──────────────────────────────────────────────────────
-    def on_monitor_toggled(self, on: bool):
-        if on:
-            if self._region is None:
-                self.btn_monitor.blockSignals(True)
-                self.btn_monitor.setChecked(False)
-                self.btn_monitor.blockSignals(False)
-                return
-            self.btn_stop.setEnabled(True)
-            self._last_frame_hash = None   # 启动时重置基线，第一帧永远跑
-            self._diff_skip_count = 0
-            self._pending_arr = None
-            self._last_ocr_norm = ""       # 重置判重基准，重启后同一句也要能再显示
-            self._last_translated_norm = ""
-            self._stabilizer.reset()
-            self._pending_translate = ""
-            self._monitor_timer.start()
-            self.tick_monitor()
-        else:
-            self._monitor_timer.stop()
-            self.btn_stop.setEnabled(False)
-            # 用户手动关监控后，允许再手动开
-            self.btn_monitor.setEnabled(True)
 
     def tick_monitor(self):
         self._capture_and_run()
@@ -823,6 +847,92 @@ class MainWindow(QWidget):
         super().closeEvent(e)
 
 
+# ──────────────────────────────────────────────────────────
+# Win11 风格 QSS —— 轻量、原生感，与 Windows 11 自带应用一致
+# ──────────────────────────────────────────────────────────
+WIN11_QSS = """
+QWidget {
+    font-family: "Segoe UI", "Microsoft YaHei UI";
+    font-size: 9pt;
+}
+
+QPushButton {
+    min-height: 26px;
+    padding: 2px 14px;
+    border: 1px solid #d0d0d0;
+    border-radius: 4px;
+    background: #fafafa;
+    color: #1f1f1f;
+}
+QPushButton:hover {
+    background: #f0f0f0;
+    border-color: #c0c0c0;
+}
+QPushButton:pressed {
+    background: #e8e8e8;
+}
+QPushButton:checked {
+    background: #0078d4;
+    border-color: #0078d4;
+    color: white;
+}
+QPushButton:checked:hover {
+    background: #106ebe;
+    border-color: #106ebe;
+}
+QPushButton:disabled {
+    color: #a0a0a0;
+    background: #f5f5f5;
+    border-color: #d8d8d8;
+}
+
+QTextEdit, QPlainTextEdit {
+    border: 1px solid #d0d0d0;
+    border-radius: 4px;
+    background: white;
+    padding: 4px 6px;
+    selection-background-color: #0078d4;
+    selection-color: white;
+}
+QTextEdit:focus, QPlainTextEdit:focus {
+    border-color: #0078d4;
+}
+
+QCheckBox {
+    spacing: 6px;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border: 1px solid #a0a0a0;
+    border-radius: 3px;
+    background: white;
+}
+QCheckBox::indicator:hover {
+    border-color: #0078d4;
+}
+QCheckBox::indicator:checked {
+    background: #0078d4;
+    border-color: #0078d4;
+    image: none;
+}
+
+QSplitter::handle {
+    background: transparent;
+}
+QSplitter::handle:horizontal {
+    width: 2px;
+}
+QSplitter::handle:vertical {
+    height: 2px;
+}
+
+QLabel {
+    color: #1f1f1f;
+}
+"""
+
+
 def main():
     app = QApplication(sys.argv)
     # Win11 系统默认字体
@@ -830,6 +940,7 @@ def main():
     # Qt 在 Windows (DirectWrite) 下会自动通过系统 font-linking
     # 为中文字符切到 Microsoft YaHei UI —— 这正是 Win11 原生应用的做法
     app.setFont(QFont("Segoe UI", 9))
+    app.setStyleSheet(WIN11_QSS)
     w = MainWindow()
     w.show()
     sys.exit(app.exec_())
