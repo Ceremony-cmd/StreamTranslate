@@ -1,0 +1,14 @@
+# 核心
+PyQt5>=5.15
+torch>=2.0
+
+# 截屏
+mss>=9.0
+numpy>=1.24
+
+# OCR
+easyocr>=1.7
+
+# 翻译（本地 Ollama，无需 python 包；在线降级用 requests / deep_translator）
+requests>=2.31
+deep_translator>=1.11

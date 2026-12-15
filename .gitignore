@@ -1,0 +1,35 @@
+# Python 缓存（必须忽略，二进制生成物不该进仓库）
+__pycache__/
+*.py[cod]
+*.pyc
+*.pyo
+
+# 虚拟环境 / 依赖
+.venv/
+venv/
+env/
+
+# Ollama 本地模型与程序（1.6GB+ 的二进制，不该进 git）
+ollama/
+.ollama/
+
+# 日志 / 临时输出
+*.log
+output.log
+*.tmp
+*.bak
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# 系统
+Thumbs.db
+.DS_Store
+
+# 测试临时脚本
+_smoke_*.py
+_exp_*.py
+check_easyocr.py
+pull_model.py
