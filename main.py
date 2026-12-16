@@ -5,6 +5,7 @@ OCR / 翻译都跑在 QThread 里，GUI 不会卡。
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 from difflib import SequenceMatcher
@@ -26,7 +27,7 @@ from PyQt5.QtWidgets import (
     QApplication, QWidget, QPushButton, QTextEdit, QCheckBox,
     QVBoxLayout, QHBoxLayout, QSplitter,
 )
-from PyQt5.QtGui import QFont
+from PyQt5.QtGui import QFont, QIcon
 
 import config
 from screen_capture import RegionSelector, Region, get_dpi_ratio
@@ -35,6 +36,16 @@ from translator import Translator
 from llm_api import ApiClient
 from model_source import ModelSourcePanel
 from utils import log_err
+
+
+def icon_path() -> str | None:
+    """定位应用图标：源码运行时取项目 resources/，打包后取 _MEIPASS/resources/。"""
+    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+    for name in ("app_new.ico", "app_icon.png", "app.ico"):
+        p = os.path.join(base, "resources", name)
+        if os.path.exists(p):
+            return p
+    return None
 
 
 # ─────────────────────────────────────────────────────────────
@@ -252,7 +263,10 @@ class MainWindow(QWidget):
         super().__init__()
         self.setObjectName("MainWindow")
         self.setWindowTitle("流式屏幕翻译器")
-        self.resize(520, 720)
+        icon = icon_path()
+        if icon:
+            self.setWindowIcon(QIcon(icon))
+        self.resize(520, 800)
         self.setMinimumSize(420, 300)
 
         # ── 引擎 ──
@@ -294,27 +308,23 @@ class MainWindow(QWidget):
         #   - 选中   → 文字"实时监控" → 框选完自动置为选中；再点一下关掉监控
         self.btn_select = QPushButton("框选")
         self.btn_select.setCheckable(True)
-        self.btn_select.setFixedHeight(28)
         self.btn_select.setMinimumWidth(72)   # 最小宽度够装 4 个中文字（实时监控）
         self.btn_select.setToolTip("进入框选模式；框选完自动进入实时监控")
         self.btn_select.clicked.connect(self.on_select_clicked)
         self.btn_select.toggled.connect(self._on_select_toggled)
 
         self.btn_stop = QPushButton("停止")
-        self.btn_stop.setFixedHeight(28)
         self.btn_stop.setMinimumWidth(72)   # 与 btn_select 同最小宽度
         self.btn_stop.setEnabled(False)
         self.btn_stop.setToolTip("停止监控 / 取消框选 / 清空区域（一键三用）")
         self.btn_stop.clicked.connect(self.on_stop)
 
         self.chk_chat = QCheckBox("对话框")
-        self.chk_chat.setFixedHeight(28)   # 与按钮同高，文字 baseline 对齐
         self.chk_chat.setChecked(False)   # 默认隐藏对话面板, 专注翻译时界面更清爽
         self.chk_chat.setToolTip("显示/隐藏下方对话面板")
         self.chk_chat.toggled.connect(self._on_chat_toggled)
 
         self.chk_float = QCheckBox("悬浮窗")
-        self.chk_float.setFixedHeight(28)   # 与按钮同高，文字 baseline 对齐
         self.chk_float.toggled.connect(self.on_float_toggled)
 
         # 统一间距常量：所有元素之间、元素到窗口边缘都用这个值
@@ -353,9 +363,11 @@ class MainWindow(QWidget):
         self.text_splitter.addWidget(self.ocr_edit)
         self.text_splitter.addWidget(self.trans_edit)
         self.text_splitter.setChildrenCollapsible(False)
+        self.text_splitter.setHandleWidth(6)
+        # OCR 原文 / 翻译结果两栏启动时严格等高，后续拖动窗口也保持 1:1
         self.text_splitter.setStretchFactor(0, 1)
-        self.text_splitter.setStretchFactor(1, 2)
-        self.text_splitter.setSizes([110, 250])
+        self.text_splitter.setStretchFactor(1, 1)
+        self.text_splitter.setSizes([180, 180])
 
         # ── 上：字幕翻译区 ──
         self.translate_panel = QWidget(self)
@@ -374,6 +386,7 @@ class MainWindow(QWidget):
         self.splitter.addWidget(self.translate_panel)
         self.splitter.addWidget(self.chat_panel)
         self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(6)
         self.splitter.setStretchFactor(0, 3)
         self.splitter.setStretchFactor(1, 4)
         self.splitter.setSizes([360, 480])
@@ -399,7 +412,7 @@ class MainWindow(QWidget):
         self.btn_drag.setAttribute(Qt.WA_TransparentForMouseEvents)
 
         # 应用对话框勾选初始状态
-        # setChecked 在 connect 之前, 信号漏发了; 另外此时 Qt 还没把 resize(520,720)
+        # setChecked 在 connect 之前, 信号漏发了; 另外此时 Qt 还没把 resize(520,800)
         # 真正应用到布局, self.height() 是默认的 100px —— 必须延迟到主事件循环跑完
         # 当前事件后才能拿到正确的窗口 / widget 高度.
         QTimer.singleShot(0, lambda: self._on_chat_toggled(self.chk_chat.isChecked()))
@@ -871,8 +884,7 @@ QWidget {
 }
 
 QPushButton {
-    min-height: 26px;
-    padding: 2px 14px;
+    padding: 1px 14px;
     border: 1px solid #d0d0d0;
     border-radius: 4px;
     background: #fafafa;
@@ -916,8 +928,8 @@ QCheckBox {
     spacing: 6px;
 }
 QCheckBox::indicator {
-    width: 14px;
-    height: 14px;
+    width: 16px;
+    height: 16px;
     border: 1px solid #a0a0a0;
     border-radius: 3px;
     background: white;
@@ -938,7 +950,7 @@ QSplitter::handle:horizontal {
     width: 2px;
 }
 QSplitter::handle:vertical {
-    height: 2px;
+    height: 6px;
 }
 
 QLabel {
@@ -949,6 +961,9 @@ QLabel {
 
 def main():
     app = QApplication(sys.argv)
+    icon = icon_path()
+    if icon:
+        app.setWindowIcon(QIcon(icon))
     # Win11 系统默认字体
     # Segoe UI 是 Win11 通用界面的标准西文字体；它不包含中文 glyph，
     # Qt 在 Windows (DirectWrite) 下会自动通过系统 font-linking

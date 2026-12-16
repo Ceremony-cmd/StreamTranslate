@@ -5,10 +5,14 @@ import os
 import shutil
 from pathlib import Path
 
-import torch
+try:
+    import torch
+    _has_torch = True
+except ImportError:
+    _has_torch = False
 
 # ── 设备 ──────────────────────────────────────────────────────
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEVICE = "cuda" if (_has_torch and torch.cuda.is_available()) else "cpu"
 
 # ── OCR（EasyOCR）────────────────────────────────────────────
 # 英文字幕：只跑英语模型，最快最准

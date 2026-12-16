@@ -22,7 +22,7 @@ class ModelSourcePanel(QWidget):
     def _build_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(6)
 
         self.title = QLabel("")
         self.title.setWordWrap(True)
