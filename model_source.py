@@ -89,7 +89,7 @@ class ModelSourcePanel(QWidget):
         self._action.addWidget(self.btn_back)
 
     def show_api_input(self):
-        self._set_title("调用 API：请输入密钥", "#444")
+        self._set_title("调用 API：请输入API Key", "#444")
         self.key_edit.clear()
         self._clear_action()
         self._action.addWidget(self.key_edit, 1)
